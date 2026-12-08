@@ -22,7 +22,7 @@ Bedrock model tokens and CloudWatch logs.
 
 ### AWS account
 - [ ] Access to the Bedrock model in `BEDROCK_MODEL_ID`, in the target region
-- [ ] IAM **execution role** for the runtime exists, trusted by `bedrock-agentcore.amazonaws.com`
+- [ ] IAM **execution role**: created by `deploy.sh`, or your own in `AGENTCORE_ROLE_ARN`, trusted by `bedrock-agentcore.amazonaws.com` and with the permissions in `runtime-role-policy.json`
 - [ ] The role can pull from ECR, write CloudWatch logs and invoke the model
 - [ ] The role has the read permissions from `deployment/bedrock/iam-policy.json`, minus the services you do not use
 - [ ] The role has **no write permissions** beyond logs (the agent only reads from AWS)
@@ -51,7 +51,7 @@ make agentcore-test-local
 
 ```bash
 export AWS_REGION=us-east-1
-export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<runtime-execution-role>
+# optional: export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<your-role>  (default: deploy.sh creates the role)
 # optional: BEDROCK_MODEL_ID, CROSS_ACCOUNT_ROLES, CROSS_ACCOUNT_ROLE_NAME, GITHUB_DRY_RUN, LOG_LEVEL
 make agentcore-deploy
 ```
@@ -101,7 +101,7 @@ make agentcore-deploy
 
 **Take the agent offline**
 ```bash
-make agentcore-destroy     # same as make agentcore-rollback: deletes the runtime
+make agentcore-destroy     # same as make agentcore-rollback: deletes the runtime, its logs, the ECR repository and the role the script created
 ```
 - [ ] The runtime is gone (`make agentcore-status`)
 - [ ] The ECR repository is kept; delete it separately if it is no longer needed
@@ -142,5 +142,5 @@ make agentcore-stop-local
 make agentcore-deploy            # confirmation, ECR push, create or update the runtime
 make agentcore-status
 make agentcore-invoke AGENTCORE_PROMPT="..."
-make agentcore-destroy           # delete the runtime (alias: agentcore-rollback)
+make agentcore-destroy           # delete everything deploy created (alias: agentcore-rollback)
 ```

@@ -214,15 +214,15 @@ make agentcore-logs           # logs of the local runtime
 make agentcore-stop-local
 
 # Real AWS account (costs money)
-export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<runtime-execution-role>
+# optional: export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<your-role>  (default: deploy.sh creates the role)
 make agentcore-deploy         # asks for confirmation, pushes to ECR, creates or updates the runtime
 make agentcore-status         # until the status is READY
 make agentcore-invoke AGENTCORE_PROMPT="What can you do?"
-make agentcore-destroy        # delete the runtime
+make agentcore-destroy        # delete the runtime, its logs, the ECR repo and the role
 ```
 
 Files: `app.py` (entrypoint), `Dockerfile`, `deploy.sh` (ECR + runtime, AWS CLI only),
-`iam-policy.json` (permissions for the execution role), `.env.example`.
+`runtime-role-policy.json` and `iam-policy.json` (permissions for the execution role), `.env.example`.
 
 Full walkthrough: [AGENTCORE_DEPLOYMENT_GUIDE.md](AGENTCORE_DEPLOYMENT_GUIDE.md).
 Before a real deployment: [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md).
