@@ -176,8 +176,9 @@ export class TestStack extends Stack {
         assert result["status"] == "error"
         assert "Not a valid CDK project" in result["error"]
     
+    @patch('aws_devops_agent.tools.aws_cdk.cdk_analysis.shutil.which', return_value='/usr/local/bin/cdk')
     @patch('subprocess.run')
-    def test_synthesize_cdk_project_success(self, mock_run):
+    def test_synthesize_cdk_project_success(self, mock_run, _mock_which):
         """Test successful CDK synthesis"""
         # Mock successful CDK synth
         mock_result = MagicMock()
@@ -213,8 +214,9 @@ export class TestStack extends Stack {
         assert "generated_templates" in result
         assert "stack_summary" in result
     
+    @patch('aws_devops_agent.tools.aws_cdk.cdk_analysis.shutil.which', return_value='/usr/local/bin/cdk')
     @patch('subprocess.run')
-    def test_synthesize_cdk_project_failure(self, mock_run):
+    def test_synthesize_cdk_project_failure(self, mock_run, _mock_which):
         """Test CDK synthesis failure"""
         # Mock failed CDK synth
         mock_result = MagicMock()

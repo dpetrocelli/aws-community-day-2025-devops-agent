@@ -99,19 +99,19 @@ def test_model_id_mapping():
     # Test friendly name mapping
     config = EnvironmentConfig(
         aws_region="us-east-1",
-        bedrock_model_id="claude-3.5-sonnet",
+        bedrock_model_id="claude-sonnet-5.5",
         port=8080,
         host="0.0.0.0"
     )
     
     mapped_id = config.get_model_id()
-    expected_id = "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+    expected_id = "us.anthropic.claude-sonnet-5-5"
     assert mapped_id == expected_id
     
     # Test direct model ID (no mapping needed)
-    config.bedrock_model_id = "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+    config.bedrock_model_id = "us.anthropic.claude-sonnet-5-5"
     mapped_id = config.get_model_id()
-    assert mapped_id == "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+    assert mapped_id == "us.anthropic.claude-sonnet-5-5"
     
     print("✅ Model ID mapping works correctly")
 

@@ -9,8 +9,7 @@
         "bedrock:InvokeModelWithResponseStream",
         "bedrock:GetFoundationModel",
         "bedrock:ListFoundationModels",
-        "bedrock:GetModelInvocationLoggingConfiguration",
-        "bedrock:PutModelInvocationLoggingConfiguration"
+        "bedrock:GetModelInvocationLoggingConfiguration"
       ],
       "Resource": "*"
     },
@@ -30,8 +29,8 @@
         "ce:GetSavingsPlansCoverage",
         "ce:GetSavingsPlansUtilizationRecommendations",
         "ce:GetRightsizingRecommendation",
-        "ce:GetUsageReport",
         "ce:GetCostAndUsageWithResources",
+        "ce:GetCostForecast",
         "ce:GetForecast",
         "ce:GetAnomalies",
         "ce:GetAnomalySubscriptions",
@@ -50,8 +49,7 @@
         "cloudwatch:GetAlarmHistory",
         "cloudwatch:DescribeAlarmHistory",
         "cloudwatch:DescribeAlarmsForMetric",
-        "cloudwatch:GetMetricWidgetImage",
-        "cloudwatch:PutMetricData"
+        "cloudwatch:GetMetricWidgetImage"
       ],
       "Resource": "*"
     },
@@ -110,14 +108,14 @@
         "config:GetComplianceDetailsByResource",
         "config:GetComplianceSummaryByConfigRule",
         "config:GetComplianceSummaryByResourceType",
-        "config:GetComplianceSummaryByResourceType",
         "config:DescribeConfigRules",
         "config:DescribeConfigurationRecorders",
         "config:DescribeConfigurationRecorderStatus",
         "config:DescribeDeliveryChannels",
         "config:DescribeDeliveryChannelStatus",
         "config:GetResourceConfigHistory",
-        "config:ListDiscoveredResources"
+        "config:ListDiscoveredResources",
+        "config:DescribeComplianceByConfigRule"
       ],
       "Resource": "*"
     },
@@ -142,9 +140,8 @@
       "Sid": "S3Access",
       "Effect": "Allow",
       "Action": [
+        "s3:ListAllMyBuckets",
         "s3:GetObject",
-        "s3:PutObject",
-        "s3:DeleteObject",
         "s3:ListBucket",
         "s3:GetBucketLocation",
         "s3:GetBucketVersioning",
@@ -280,6 +277,25 @@
         "support:DescribeIssueTypes"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "InventoryAndAuditReadAccess",
+      "Effect": "Allow",
+      "Action": [
+        "rds:DescribeDBInstances",
+        "lambda:ListFunctions",
+        "cloudtrail:DescribeTrails",
+        "cloudtrail:GetTrailStatus",
+        "ec2:DescribeAddresses",
+        "elasticloadbalancing:DescribeLoadBalancers"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CrossAccountReadRole",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::*:role/REPLACE_WITH_CROSS_ACCOUNT_ROLE_NAME"
     }
   ]
 }

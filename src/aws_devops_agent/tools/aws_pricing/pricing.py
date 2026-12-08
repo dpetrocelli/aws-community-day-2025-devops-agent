@@ -36,6 +36,7 @@ def get_real_aws_pricing(service: str, instance_type: str = None, region: str = 
         Dict containing real AWS pricing data from Pricing API
     """
     try:
+        result = None  # stays None when the MCP server or the tool is unavailable
         if mcp_client:
             # Use real MCP client for live AWS pricing
             pricing_client = mcp_client.get_pricing_client()
@@ -56,7 +57,7 @@ def get_real_aws_pricing(service: str, instance_type: str = None, region: str = 
                                 }
                             )
             
-            if result.get("status") == "success":
+            if result and result.get("status") == "success":
                 return {
                     "status": "success",
                     "service": service,
@@ -68,7 +69,7 @@ def get_real_aws_pricing(service: str, instance_type: str = None, region: str = 
                     "savings_opportunities": _calculate_savings_opportunities(result.get("pricing", {}))
                 }
             else:
-                return {"status": "error", "error": result.get("error", "Pricing query failed")}
+                return {"status": "error", "error": result.get("error", "Pricing query failed") if result else "AWS Pricing MCP server or tool not available"}
         else:
             # Fallback mock data for testing
             return _get_mock_pricing_data(service, instance_type, region)
@@ -158,6 +159,7 @@ def get_service_pricing_overview(service: str, region: str = "us-east-1") -> Dic
         Dict containing service pricing overview
     """
     try:
+        result = None  # stays None when the MCP server or the tool is unavailable
         if mcp_client:
             # Use real MCP client for service pricing overview
             pricing_client = mcp_client.get_pricing_client()
@@ -175,7 +177,7 @@ def get_service_pricing_overview(service: str, region: str = "us-east-1") -> Dic
                                 }
                             )
             
-            if result.get("status") == "success":
+            if result and result.get("status") == "success":
                 return {
                     "status": "success",
                     "service": service,
@@ -186,7 +188,7 @@ def get_service_pricing_overview(service: str, region: str = "us-east-1") -> Dic
                     "last_updated": datetime.now().isoformat()
                 }
             else:
-                return {"status": "error", "error": result.get("error", "Service pricing query failed")}
+                return {"status": "error", "error": result.get("error", "Service pricing query failed") if result else "AWS Pricing MCP server or tool not available"}
         else:
             # Fallback mock data for testing
             return _get_mock_service_overview(service, region)

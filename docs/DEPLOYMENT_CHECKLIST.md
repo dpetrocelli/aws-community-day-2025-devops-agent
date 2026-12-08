@@ -1,233 +1,146 @@
 # 🚀 Production Deployment Checklist - Bedrock AgentCore
 
-## Pre-Deployment Verification
+Use this list for every deployment of the agent to Amazon Bedrock AgentCore Runtime.
+The commands and their details are in
+[AGENTCORE_DEPLOYMENT_GUIDE.md](AGENTCORE_DEPLOYMENT_GUIDE.md).
 
-### Environment Setup
-- [ ] Virtual environment created and activated (`.venv/`)
-- [ ] All dependencies installed (`make setup` completed successfully)
-- [ ] Bedrock AgentCore CLI installed in virtual environment
-- [ ] AWS credentials configured for production account
-- [ ] AWS CLI authenticated and working (`aws sts get-caller-identity`)
+Steps marked **(no AWS)** run on your machine and cost nothing. Steps marked
+**(real AWS)** create billable resources: ECR storage, AgentCore Runtime sessions,
+Bedrock model tokens and CloudWatch logs.
 
-### Code Quality
-- [ ] All tests passing (`make test`)
-- [ ] Code formatted (`make format`)
-- [ ] No linting errors
-- [ ] Code review completed and approved
-- [ ] AgentCore wrapper tested locally (`make agentcore-test-local`)
+## 1. Before you start
 
-### MCP Integration
-- [ ] MCP servers installed and functional (`make mcp-check`)
-- [ ] MCP connections tested (`make mcp-test`)
-- [ ] Real AWS APIs accessible via MCP servers
-- [ ] Fallback mechanisms working for MCP failures
+### Code
+- [ ] Offline tests pass: `make test`
+- [ ] The CI workflow is green on the commit you are deploying
+- [ ] Changes reviewed and approved
 
-### Configuration
-- [ ] Production environment variables set
-- [ ] AWS region configured correctly (us-east-1)
-- [ ] Model configuration appropriate for production
-- [ ] Logging level set to INFO or WARNING (not DEBUG)
+### Tools on the machine that deploys
+- [ ] Docker with `buildx` (the image is built for `linux/arm64`)
+- [ ] AWS CLI v2 with the `bedrock-agentcore-control` commands (`aws bedrock-agentcore-control help`)
+- [ ] `aws sts get-caller-identity` shows the account you intend to deploy to
 
-## Deployment Steps
+### AWS account
+- [ ] Access to the Bedrock model in `BEDROCK_MODEL_ID`, in the target region
+- [ ] IAM **execution role** for the runtime exists, trusted by `bedrock-agentcore.amazonaws.com`
+- [ ] The role can pull from ECR, write CloudWatch logs and invoke the model
+- [ ] The role has the read permissions from `deployment/bedrock/iam-policy.json`, minus the services you do not use
+- [ ] The role has **no write permissions** beyond logs (the agent only reads from AWS)
 
-### 1. Configuration Phase
+### Agent settings
+- [ ] `BEDROCK_MODEL_ID` and `AWS_REGION` chosen for production
+- [ ] `LOG_LEVEL` is `INFO` or `WARNING`, not `DEBUG`
+- [ ] Multi-account: `CROSS_ACCOUNT_ROLES` (or `CROSS_ACCOUNT_ROLE_NAME`) set, the `CrossAccountReadRole` statement of the policy points at that role name, and each target role is read-only and trusts the execution role
+- [ ] `ALLOW_CROSS_ACCOUNT_WRITES` is **unset** unless tagging through the agent was explicitly approved
+- [ ] GitHub: decided between no token (pull requests are described, never created), `GITHUB_DRY_RUN=true`, or a token scoped to the repositories the agent may touch
+- [ ] No secret is written in the repository, the image or the deploy command history
+
+## 2. Local verification (no AWS)
+
 ```bash
-# Configure AgentCore for production
-make agentcore-configure
-```
-
-**Verification Required:**
-- [ ] Review generated `.bedrock_agentcore.yaml` file
-- [ ] Verify entrypoint points to correct file (`app.py`)
-- [ ] Confirm region is set to `us-east-1`
-- [ ] Check environment is set to `production`
-- [ ] Validate agent name is appropriate
-
-### 2. Local Testing Phase
-```bash
-# Test deployment locally before production
+make agentcore-build
 make agentcore-test-local
 ```
 
-**Verification Required:**
-- [ ] Agent starts successfully locally
-- [ ] All tools are loaded and functional
-- [ ] MCP servers connect properly
-- [ ] Agent responds to test queries
-- [ ] No critical errors in logs
+- [ ] The image builds
+- [ ] `GET /ping` answers `{"status":"Healthy"}`
+- [ ] `POST /invocations` returns `"status": "success"` with a sensible answer
+- [ ] `make agentcore-logs` (with `KEEP=1` on the test) shows no startup errors
 
-### 3. Human Verification Phase
+## 3. Deploy (real AWS)
+
 ```bash
-# Run human verification (mandatory)
-make agentcore-deploy-verify
-```
-
-**Verification Required:**
-- [ ] Authorized personnel confirmed
-- [ ] Configuration reviewed and approved
-- [ ] Ready to proceed with production deployment
-- [ ] Rollback plan understood and available
-
-### 4. Production Deployment
-```bash
-# Deploy to production (only after all verifications)
+export AWS_REGION=us-east-1
+export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<runtime-execution-role>
+# optional: BEDROCK_MODEL_ID, CROSS_ACCOUNT_ROLES, CROSS_ACCOUNT_ROLE_NAME, GITHUB_DRY_RUN, LOG_LEVEL
 make agentcore-deploy
 ```
 
-**Verification Required:**
-- [ ] Deployment completed successfully
-- [ ] No deployment errors
-- [ ] Agent status shows as running
+- [ ] The confirmation prompt shows the expected **account**, **region** and **role**
+- [ ] The person deploying is authorized for that account
+- [ ] The image was pushed to ECR and the runtime was created or updated without errors
 
-## Post-Deployment Verification
-
-### Immediate Verification (0-5 minutes)
-- [ ] Check deployment status (`make agentcore-status`)
-- [ ] Test agent functionality (`make agentcore-test`)
-- [ ] Verify logs show no critical errors (`make agentcore-logs`)
-- [ ] Confirm all tools are accessible
-
-### Functional Testing (5-15 minutes)
-- [ ] Test cost analysis capabilities
-- [ ] Test IaC analysis tools
-- [ ] Test security compliance tools
-- [ ] Test multi-account operations
-- [ ] Test GitHub integration tools
-
-### Performance Monitoring (15-30 minutes)
-- [ ] Monitor response times
-- [ ] Check resource utilization
-- [ ] Verify MCP server connections
-- [ ] Monitor error rates
-- [ ] Check memory usage
-
-### Long-term Monitoring (ongoing)
-- [ ] Set up CloudWatch alarms
-- [ ] Monitor cost impact
-- [ ] Track agent performance metrics
-- [ ] Review logs regularly
-- [ ] Monitor MCP server health
-
-## Rollback Procedures
-
-### Immediate Rollback (if critical issues)
-```bash
-# Rollback deployment
-make agentcore-rollback
-```
-
-**Rollback Verification:**
-- [ ] Rollback completed successfully
-- [ ] Previous version restored
-- [ ] Agent functionality verified
-- [ ] No data loss occurred
-
-### Investigation Phase
-- [ ] Review logs for root cause
-- [ ] Identify specific failure points
-- [ ] Document issues and solutions
-- [ ] Plan remediation steps
-
-### Re-deployment (after fixes)
-- [ ] Fix identified issues
-- [ ] Test fixes locally
-- [ ] Follow full deployment checklist again
-- [ ] Monitor closely after re-deployment
-
-## Emergency Contacts
-
-### Primary Contacts
-- **Deployment Lead**: [Name] - [Email] - [Phone]
-- **AWS Admin**: [Name] - [Email] - [Phone]
-- **DevOps Team**: [Name] - [Email] - [Phone]
-
-### Escalation Path
-1. **Level 1**: DevOps Team (immediate response)
-2. **Level 2**: AWS Admin (if AWS-related issues)
-3. **Level 3**: Deployment Lead (if critical issues)
-4. **Level 4**: Management (if business impact)
-
-## Security Considerations
-
-### Access Control
-- [ ] Only authorized personnel can deploy
-- [ ] AWS credentials properly secured
-- [ ] No hardcoded secrets in code
-- [ ] Environment variables properly configured
-
-### Data Protection
-- [ ] No sensitive data in logs
-- [ ] Proper data encryption in transit
-- [ ] Secure communication with AWS APIs
-- [ ] MCP server connections secured
-
-### Compliance
-- [ ] Deployment follows company policies
-- [ ] All changes documented
-- [ ] Audit trail maintained
-- [ ] Compliance requirements met
-
-## Success Criteria
-
-### Technical Success
-- [ ] Agent deploys without errors
-- [ ] All tools functional
-- [ ] Performance within acceptable limits
-- [ ] No critical security issues
-
-### Business Success
-- [ ] Agent provides value to users
-- [ ] Cost optimization recommendations accurate
-- [ ] Security analysis comprehensive
-- [ ] Compliance reporting effective
-
-## Post-Deployment Tasks
-
-### Documentation
-- [ ] Update deployment documentation
-- [ ] Document any configuration changes
-- [ ] Update runbooks if needed
-- [ ] Share lessons learned
-
-### Monitoring Setup
-- [ ] Configure CloudWatch dashboards
-- [ ] Set up alerting rules
-- [ ] Create monitoring runbooks
-- [ ] Train team on monitoring tools
-
-### Maintenance Planning
-- [ ] Schedule regular health checks
-- [ ] Plan for updates and patches
-- [ ] Create maintenance windows
-- [ ] Document maintenance procedures
-
----
-
-## Quick Reference Commands
+## 4. After the deployment (real AWS)
 
 ```bash
-# Setup and Installation
-make setup                    # Complete setup including AgentCore
-make agentcore-install        # Install AgentCore CLI only
-
-# Configuration and Testing
-make agentcore-configure      # Configure for production
-make agentcore-test-local     # Test locally before deployment
-
-# Deployment
-make agentcore-deploy-verify  # Human verification (mandatory)
-make agentcore-deploy         # Deploy to production
-
-# Monitoring and Management
-make agentcore-status         # Check deployment status
-make agentcore-logs           # View logs
-make agentcore-test           # Test deployed agent
-make agentcore-monitor        # Comprehensive monitoring
-
-# Emergency
-make agentcore-rollback       # Rollback deployment
+make agentcore-status
+make agentcore-invoke AGENTCORE_PROMPT="What can you do?"
 ```
 
----
+### First minutes
+- [ ] `make agentcore-status` reports `READY`
+- [ ] `make agentcore-invoke` returns an answer
+- [ ] The runtime log group in CloudWatch Logs shows no errors
 
-**⚠️ CRITICAL REMINDER**: This checklist must be completed in full before any production deployment. No shortcuts or skipped steps are allowed.
+### Functional checks
+Run each with `make agentcore-invoke AGENTCORE_PROMPT="..."`:
+- [ ] Costs: "Analyze my AWS costs for the last 30 days" returns figures that match Cost Explorer
+- [ ] Unused resources: "List unused resources in us-east-1" returns real resource IDs
+- [ ] Security: "Review the security findings in this account"
+- [ ] Compliance: "Check my AWS infrastructure for SOC2 compliance"
+- [ ] Multi-account (if configured): "List EC2 instances in all my accounts" covers every configured account, and unreachable accounts appear as errors
+- [ ] Pull requests: a request for one comes back as a dry run unless a token was deliberately configured
+
+### Ongoing
+- [ ] CloudWatch alarm on runtime errors
+- [ ] AWS Budget or cost anomaly alert covering Bedrock and AgentCore
+- [ ] A date to review the logs and the cost of the first week
+
+## 5. Rollback
+
+`make agentcore-deploy` updates the runtime in place. There is no automatic return to
+the previous version.
+
+**Go back to a previous image**
+```bash
+git checkout <last-good-commit>
+make agentcore-deploy
+```
+- [ ] `make agentcore-status` reports `READY`
+- [ ] `make agentcore-invoke` answers again
+
+**Take the agent offline**
+```bash
+make agentcore-destroy     # same as make agentcore-rollback: deletes the runtime
+```
+- [ ] The runtime is gone (`make agentcore-status`)
+- [ ] The ECR repository is kept; delete it separately if it is no longer needed
+
+**Afterwards**
+- [ ] Root cause found in the CloudWatch logs
+- [ ] Fix verified with `make agentcore-test-local` before deploying again
+
+## 6. Security review
+
+- [ ] Only authorized people hold the credentials that can run `make agentcore-deploy`
+- [ ] The execution role follows least privilege (see section 1)
+- [ ] Cross-account roles are read-only
+- [ ] Prompts and answers in the logs contain no secrets
+- [ ] Whoever calls the runtime is responsible for consent to write actions: behind the API there is no interactive confirmation (see [SAFETY_GUIDELINES.md](SAFETY_GUIDELINES.md))
+
+## Contacts
+
+| Role | Name | Contact |
+|---|---|---|
+| Deployment lead | | |
+| AWS account owner | | |
+| On call | | |
+
+## Quick reference
+
+```bash
+# No AWS
+make test
+make agentcore-build
+make agentcore-test-local        # KEEP=1 leaves the local runtime running
+make agentcore-test              # call the local runtime
+make agentcore-logs              # logs of the local runtime
+make agentcore-monitor           # local runtime: state, /ping, recent logs
+make agentcore-stop-local
+
+# Real AWS (costs money)
+make agentcore-deploy            # confirmation, ECR push, create or update the runtime
+make agentcore-status
+make agentcore-invoke AGENTCORE_PROMPT="..."
+make agentcore-destroy           # delete the runtime (alias: agentcore-rollback)
+```

@@ -1,0 +1,7 @@
+# Build context is the repository root: send only what the image needs
+*
+!requirements_production.txt
+!src
+!deployment/bedrock/app.py
+**/__pycache__
+**/*.pyc

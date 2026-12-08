@@ -1,17 +1,19 @@
 # Production Dependencies - AWS DevOps Agent
-# Clean requirements for production use only
+# Used by the AgentCore Runtime image (deployment/bedrock/Dockerfile).
+# Tested with strands-agents 1.69, bedrock-agentcore 1.30, mcp 2.3, boto3 1.44, pandas 3.1.
+# bedrock-agentcore-starter-toolkit is not listed: it is deprecated and the runtime
+# only needs the bedrock-agentcore SDK.
 
 # MCP Protocol support
-mcp
+mcp>=1.20
 
-# Strands SDK (requires access)
-strands-agents
-bedrock-agentcore
-bedrock-agentcore-starter-toolkit
+# Strands SDK + AgentCore Runtime SDK
+strands-agents>=1.20
+bedrock-agentcore>=1.0
 
 # AWS SDK
-boto3
+boto3>=1.40
 
 # Data processing
-pandas
-openpyxl
+pandas>=2.2
+openpyxl>=3.1

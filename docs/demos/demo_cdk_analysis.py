@@ -5,6 +5,7 @@ This demonstrates the CDK analysis tools without requiring the full agent setup
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import json
@@ -128,7 +129,13 @@ def demo_cdk_analysis():
     # Create temporary directory for demo project
     with tempfile.TemporaryDirectory() as temp_dir:
         project_path = os.path.join(temp_dir, "demo-cdk-project")
-        create_sample_cdk_project(project_path)
+        # Prefer the versioned demo app: it ships a synthesized template, so the demo
+        # also works without the CDK CLI
+        example = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "cdk-demo")
+        if os.path.exists(os.path.join(example, "cdk.json")):
+            shutil.copytree(example, project_path)
+        else:
+            create_sample_cdk_project(project_path)
         
         print(f"📁 Created demo CDK project at: {project_path}")
         print()

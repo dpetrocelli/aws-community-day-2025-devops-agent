@@ -21,7 +21,7 @@ print("💰 Testing Cost Explorer MCP Server...")
 cost_mcp_client = MCPClient(lambda: stdio_client(
     StdioServerParameters(
         command="uvx", 
-        args=["awslabs.cost-explorer-mcp-server@latest"],
+        args=["awslabs.billing-cost-management-mcp-server@latest"],
         env=aws_env
     )
 ))

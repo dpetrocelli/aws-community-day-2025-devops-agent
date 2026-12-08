@@ -4,49 +4,27 @@ This directory contains the comprehensive test suite for the AWS DevOps Agent, o
 
 ## 📁 Test Organization
 
-### 🏗️ **CDK Tests** (`cdk/`)
-Tests for AWS CDK analysis functionality:
-- `test_cdk_analysis.py` - Core CDK analysis functions
-- `test_cdk_integration.py` - CDK integration with main agent
-- `test_cdk_interactive.py` - Interactive CDK testing
-- `test_cdk_no_strands.py` - CDK tests without Strands dependency
-- `test_cdk_simple.py` - Simple CDK functionality tests
-- `test_cdk_standalone.py` - Standalone CDK analysis tests
+| Folder | Files | Needs |
+|---|---|---|
+| `unit/` | `test_aws_devops_agent.py` (tools and agent), `test_local_mode.py` (Ollama provider, emulator endpoint), `test_talk_demos.py` (every demo from the talk: Terraform and CDK examples, pull request dry run, consent, compliance, organization costs) | Nothing: offline |
+| `cdk/` | `test_cdk_analysis.py` | Nothing: offline |
+| `terraform/` | `test_terraform_analysis.py`, `test_terraform_integration.py` | Nothing: offline |
+| `security/` | `test_aws_security_analysis.py` | Nothing: offline |
+| `document_generation/` | `test_document_generation.py`, `test_agent_document_generation.py` | Nothing: offline |
+| `unit/test_strands_mcp.py`, `unit/test_terraform_mcp.py`, `integration/` | MCP servers, GitHub, complete workflow | Live only: AWS credentials, GitHub token, network |
+| `github/run_github_mcp_integration.py` | Manual script, not collected by pytest | GitHub token |
 
-### 📄 **Document Generation Tests** (`document_generation/`)
-Tests for document generation and reporting:
-- `test_document_generation.py` - Core document generation functionality
-- `test_agent_document_generation.py` - Document generation through agent
-
-### 🔗 **Integration Tests** (`integration/`)
-End-to-end integration tests:
-- `test_complete_workflow.py` - Complete agent workflow testing
-- `test_github_mcp.py` - GitHub MCP integration tests
-- `test_mcp_integration.py` - MCP server integration tests
-- `test_simple_mcp.py` - Basic MCP functionality tests
-
-### 🧩 **Unit Tests** (`unit/`)
-Individual component unit tests:
-- `test_aws_devops_agent.py` - Main agent unit tests
-- `test_strands_mcp.py` - Strands MCP client tests
-- `test_terraform_mcp.py` - Terraform MCP integration tests
-
-### 🚀 **Quick Tests** (Root)
-Quick testing and interactive scripts:
-- `quick_test.py` - Quick functionality verification
-- `interactive_test.py` - Interactive testing interface
+`conftest.py` makes the default run offline: it hides AWS and GitHub credentials from
+the test process and does not collect the live modules. `RUN_LIVE_TESTS=1` turns them on.
 
 ## 🧪 Running Tests
 
-### Run All Tests
 ```bash
-# From project root
-python -m pytest tests/
+make test        # all offline tests (what CI runs)
+make test-all    # offline + live, with your AWS and GitHub configuration
 
-# With verbose output
-python -m pytest tests/ -v
-
-# With coverage
+# Directly
+python -m pytest tests/ -q
 python -m pytest tests/ --cov=src/aws_devops_agent
 ```
 
@@ -121,7 +99,7 @@ export LOG_LEVEL=INFO
 ```
 
 ### Test Data
-- **Fixtures**: Located in `tests/fixtures/`
+- **Example projects**: `examples/terraform-demo` and `examples/cdk-demo`
 - **Mock Data**: Generated during test execution
 - **Sample Projects**: Created for CDK testing
 

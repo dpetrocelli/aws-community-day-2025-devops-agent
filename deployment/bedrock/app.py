@@ -1,96 +1,95 @@
 #!/usr/bin/env python3
 """
-AWS DevOps Agent using Strands + Bedrock Agent Core
-Production-ready agent for cost optimization, IaC analysis, and compliance validation
+AWS DevOps Agent - Amazon Bedrock AgentCore Runtime entrypoint.
+
+Serves the AgentCore Runtime HTTP contract through the bedrock-agentcore SDK:
+  POST /invocations   run the agent        GET /ping   health check
+on 0.0.0.0:8080. The same file runs in the container that AgentCore hosts and on a
+laptop (see docs/AGENTCORE_DEPLOYMENT_GUIDE.md):
+
+  MODEL_PROVIDER=bedrock (default)  Bedrock model, needs AWS credentials
+  MODEL_PROVIDER=ollama             local Ollama model, no AWS account needed
+  AWS_ENDPOINT_URL=http://...       send the AWS tool calls to a local emulator
 """
 
-import sys
-import os
 import logging
-import traceback
-from pathlib import Path
-from datetime import datetime
-
-# Add project paths for modern src/ layout
-project_root = Path(__file__).parent.parent.parent
-src_path = project_root / "src"
-sys.path.insert(0, str(src_path))
-
-from strands import Agent
-from bedrock_agentcore.runtime import BedrockAgentCoreApp
-
-# Import our AWS DevOps tools from new structure
-from aws_devops_agent.tools import *
-from aws_devops_agent.config import get_config
-
-# Import specific tools that might not be in __init__.py
-from aws_devops_agent.tools.aws_cost.optimization import get_cost_forecast_mcp, compare_cost_periods_mcp
-from aws_devops_agent.tools.aws_cost.resources import scan_live_aws_resources, analyze_unused_resources, get_resource_utilization_metrics, discover_cross_account_resources
-from aws_devops_agent.tools.aws_cost.multi_account import list_cross_account_resources, execute_cross_account_operation, monitor_cross_account_compliance
-from aws_devops_agent.tools.github.integration import update_iac_via_github, list_infrastructure_repositories, monitor_infrastructure_prs
-
-# Load configuration from environment variables
 import os
+import sys
+import traceback
+import uuid
+from collections import OrderedDict
 from pathlib import Path
 
-# Import centralized environment configuration
-from aws_devops_agent.config.env_config import load_env_file, get_env_config
+# Repo checkout: <root>/deployment/bedrock/app.py -> <root>/src. In the container the
+# package lives in /app/src and is already on PYTHONPATH.
+_here = Path(__file__).resolve().parent
+for _candidate in (_here / "src", _here.parent.parent / "src"):
+    if (_candidate / "aws_devops_agent").is_dir():
+        sys.path.insert(0, str(_candidate))
+        break
 
-# Load .env file
+from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from strands import Agent
+
+from aws_devops_agent.config import get_config
+from aws_devops_agent.config.env_config import get_env_config, load_env_file
+from aws_devops_agent.tools import *  # noqa: F401,F403
+from aws_devops_agent.tools.aws_cost.multi_account import (
+    execute_cross_account_operation,
+    list_cross_account_resources,
+    monitor_cross_account_compliance,
+)
+from aws_devops_agent.tools.aws_cost.optimization import compare_cost_periods_mcp, get_cost_forecast_mcp
+from aws_devops_agent.tools.aws_cost.resources import (
+    analyze_unused_resources,
+    discover_cross_account_resources,
+    get_resource_utilization_metrics,
+    scan_live_aws_resources,
+)
+from aws_devops_agent.tools.github.integration import (
+    list_infrastructure_repositories,
+    monitor_infrastructure_prs,
+    update_iac_via_github,
+)
+
 load_env_file()
 
-# Get environment configuration with strict validation for production
+MODEL_PROVIDER = os.getenv("MODEL_PROVIDER", "bedrock").strip().lower() or "bedrock"
+
+# With Bedrock every setting must be explicit, so a deploy never runs on a default
+# region or model. With a local model BEDROCK_MODEL_ID is not used, so it is not required.
 try:
-    env_config = get_env_config(strict_validation=True)
-    print("✅ Environment configuration loaded successfully")
-    print(f"   AWS Region: {env_config.aws_region}")
-    print(f"   Model ID: {env_config.bedrock_model_id}")
-    print(f"   Server: {env_config.host}:{env_config.port}")
-    
-    # Show any configuration warnings
-    warnings = env_config.validate_configuration()
-    if warnings:
-        print("\n⚠️  Configuration warnings:")
-        for warning in warnings:
-            print(f"   - {warning}")
-    
+    env_config = get_env_config(strict_validation=(MODEL_PROVIDER == "bedrock"))
 except EnvironmentError as e:
-    print("🚨 CRITICAL: Environment configuration failed")
-    print("=" * 60)
-    print(str(e))
-    print("\n🔒 DEPLOYMENT BLOCKED - No defaults will be used for safety")
-    print("\n💡 Required Actions:")
-    print("  1. Set system environment variables:")
-    print("     export AWS_REGION=us-east-1")
-    print("     export BEDROCK_MODEL_ID=claude-3.5-sonnet")
-    print("     export PORT=8080")
-    print("     export HOST=0.0.0.0")
-    print("\n  2. Or create a .env file in deployment/bedrock/")
-    print("     make agentcore-env-dev    # for development")
-    print("     make agentcore-env-prod   # for production")
-    print("\n  3. Verify configuration before deployment:")
-    print("     make agentcore-configure")
-    print("\n⚠️  This prevents accidental deployments with wrong settings!")
-    exit(1)
+    print("Environment configuration failed:\n" + str(e))
+    print("\nSet AWS_REGION, BEDROCK_MODEL_ID, PORT and HOST (see deployment/bedrock/.env.example),")
+    print("or MODEL_PROVIDER=ollama to run with a local model.")
+    sys.exit(1)
 
-# Get model ID from centralized config
-model_id = env_config.get_model_id()
+config = get_config()
 
-# Configure logging
 logging.basicConfig(
-    level=getattr(logging, env_config.log_level.upper()),
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('/tmp/aws-devops-agent.log')
-    ]
+    level=getattr(logging, env_config.log_level.upper(), logging.INFO),
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("aws_devops_agent.agentcore")
 
-# Create the Strands agent
-agent = Agent(
-    model=model_id,
-    tools=[
+
+def build_model():
+    """Bedrock model ID (resolved by Strands) or a local Ollama model."""
+    if config.model_provider == "ollama":
+        from strands.models.ollama import OllamaModel
+
+        return OllamaModel(
+            host=config.ollama_host,
+            model_id=config.model.model_id,
+            temperature=config.model.temperature,
+            max_tokens=config.model.max_tokens,
+        )
+    return config.model.model_id
+
+
+TOOLS = [
         # Cost Optimization Tools (AWS Pricing API)
         get_real_aws_pricing,
         analyze_price_optimization_opportunities,
@@ -180,8 +179,9 @@ agent = Agent(
         generate_terraform_analysis_document,
         list_generated_documents,
         get_document_info,
-    ],
-    system_prompt="""Eres un especialista en AWS DevOps desplegado en Bedrock Agent Core con acceso completo a APIs reales de AWS via servidores MCP.
+]
+
+SYSTEM_PROMPT = """Eres un especialista en AWS DevOps desplegado en Bedrock Agent Core con acceso completo a APIs reales de AWS via servidores MCP.
 
 TUS CAPACIDADES PRINCIPALES:
 💰 OPTIMIZACIÓN DE COSTOS:
@@ -234,124 +234,86 @@ FLUJO DE TRABAJO CONVERSACIONAL:
 2. Determina qué herramientas usar y en qué secuencia
 3. Ejecuta análisis usando datos reales de AWS via MCP
 4. Combina resultados en una respuesta integral
-5. Genera PRs automáticos cuando sea apropiado
+5. NUNCA crea PRs automáticamente - SIEMPRE pide consentimiento explícito
 6. Proporciona next steps accionables
 
 IMPORTANTE:
 - Siempre especifica que los datos provienen de APIs reales de AWS via MCP servers
 - Incluye números específicos y ahorros en dólares
-- Genera PRs automáticamente para cambios seguros
+- NUNCA crees PRs, commits o pushes sin consentimiento explícito del usuario
 - Proporciona executive summaries para stakeholders
 - Mantén foco en ROI y value delivery
 
-Responde de manera concisa pero completa, integrando múltiples fuentes de datos en un análisis coherente.""",
-    name="AWS DevOps Agent",
-    description="Production AWS DevOps agent for cost optimization, IaC analysis, compliance validation, and automated infrastructure improvements",
-)
+Responde de manera concisa pero completa, integrando múltiples fuentes de datos en un análisis coherente."""
 
-# Create the Bedrock Agent Core app with environment configuration
+MAX_SESSIONS = int(os.getenv("AGENT_MAX_SESSIONS", "32"))
+_agents: "OrderedDict[str, Agent]" = OrderedDict()
+
+
+def get_agent(session_id: str) -> Agent:
+    """One Agent (one conversation history) per AgentCore session."""
+    if session_id in _agents:
+        _agents.move_to_end(session_id)
+        return _agents[session_id]
+    agent = Agent(
+        model=build_model(),
+        tools=TOOLS,
+        system_prompt=SYSTEM_PROMPT,
+        name="AWS DevOps Agent",
+        description="AWS DevOps agent for cost optimization, IaC analysis and compliance validation",
+        callback_handler=None,
+    )
+    _agents[session_id] = agent
+    while len(_agents) > MAX_SESSIONS:
+        _agents.popitem(last=False)
+    return agent
+
+
 app = BedrockAgentCoreApp(debug=env_config.debug_mode)
 
 
 @app.entrypoint
-def invoke(payload):
-    """Process user input and return a response"""
-    request_id = f"req_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    logger.info(f"[{request_id}] Received AWS DevOps payload: {payload}")
+def invoke(payload, context=None):
+    """POST /invocations. Payload: {"prompt": "..."} (also accepts inputText / query)."""
+    request_id = f"req_{uuid.uuid4().hex[:12]}"
+    payload = payload if isinstance(payload, dict) else {}
+    if isinstance(payload.get("input"), dict):  # {"input": {"prompt": ...}} form
+        payload = payload["input"]
+    user_message = payload.get("prompt") or payload.get("inputText") or payload.get("query")
+    if not isinstance(user_message, str) or not user_message.strip():
+        return {"status": "error", "error": 'Missing "prompt" in the request payload', "request_id": request_id}
+
+    # AgentCore sends the session in X-Amzn-Bedrock-AgentCore-Runtime-Session-Id
+    session_id = getattr(context, "session_id", None) or "default"
+    logger.info("[%s] session=%s prompt=%s", request_id, session_id, user_message[:100])
 
     try:
-        # Extract user message
-        user_message = payload.get("prompt", "")
-        if not user_message:
-            user_message = payload.get("inputText", "")
-        if not user_message:
-            user_message = payload.get("query", "Analyze AWS infrastructure and provide optimization recommendations")
-
-        logger.info(f"[{request_id}] Processing query: {user_message[:100]}...")
-
-        # Process with Strands agent
-        response = agent(user_message)
-        logger.info(f"[{request_id}] Agent response generated successfully")
-
-        # Return JSON serializable response
-        if isinstance(response, str):
-            result = {
-                "response": response,
-                "status": "success",
-                "agent": "AWS DevOps Agent",
-                "request_id": request_id,
-                "capabilities": [
-                    "Real-time AWS cost analysis",
-                    "IaC analysis (Terraform/CloudFormation)",
-                    "Security compliance validation",
-                    "Multi-account operations",
-                    "Automated PR generation"
-                ]
-            }
-        else:
-            result = {
-                "response": str(response),
-                "status": "success",
-                "agent": "AWS DevOps Agent",
-                "request_id": request_id,
-                "data_source": "Real AWS APIs via MCP servers"
-            }
-
-        logger.info(f"[{request_id}] Request completed successfully")
-        return result
-
-    except Exception as e:
-        error_msg = f"Error processing AWS DevOps request: {str(e)}"
-        logger.error(f"[{request_id}] {error_msg}")
-        logger.error(f"[{request_id}] Traceback: {traceback.format_exc()}")
-        
+        result = get_agent(session_id)(user_message)
         return {
-            "response": error_msg,
+            "response": str(result).strip(),
+            "status": "success",
+            "agent": "AWS DevOps Agent",
+            "request_id": request_id,
+            "session_id": session_id,
+            "model_provider": config.model_provider,
+            "model_id": config.model.model_id,
+        }
+    except Exception as e:  # the runtime answers 200 with the error so callers see the cause
+        logger.error("[%s] %s\n%s", request_id, e, traceback.format_exc())
+        return {
+            "response": f"Error processing request: {e}",
             "status": "error",
             "error": str(e),
             "request_id": request_id,
-            "suggestion": "Check AWS credentials and MCP server connectivity",
-            "timestamp": datetime.now().isoformat()
+            "suggestion": "Check model access, AWS credentials and MCP server connectivity",
         }
-
-
-@app.route("/health")
-def health_check():
-    """Health check endpoint for monitoring"""
-    return {
-        "status": "healthy",
-        "agent": "AWS DevOps Agent",
-        "version": "1.0.0",
-        "timestamp": str(Path(__file__).stat().st_mtime),
-        "environment": {
-            "aws_region": env_config.aws_region,
-            "model_id": env_config.bedrock_model_id,
-            "debug_mode": env_config.debug_mode
-        }
-    }
-
-
-@app.route("/metrics")
-def metrics():
-    """Metrics endpoint for monitoring"""
-    return {
-        "agent_name": "AWS DevOps Agent",
-        "version": "1.0.0",
-        "uptime": "running",
-        "tools_loaded": len(agent.tools),
-        "environment": env_config.to_dict()
-    }
 
 
 if __name__ == "__main__":
-    print("🚀 Starting AWS DevOps Agent")
-    print(f"🤖 Agent: {agent.name}")
-    print(f"🧠 Model: {model_id}")
-    print(f"🔧 Debug Mode: {env_config.debug_mode}")
-    print(f"🌐 Server: {env_config.host}:{env_config.port}")
-    print("🔧 Modern Structure: src/ layout with domain-organized tools")
-    print("💰 Tools: Cost optimization, IaC analysis, compliance validation, multi-account operations")
-    print("🔌 MCP Integration: Real AWS APIs via official MCP servers")
-    print("🌐 Starting Bedrock Agent Core app...")
-    
+    endpoint = os.getenv("AWS_ENDPOINT_URL")
+    print("Starting AWS DevOps Agent on the AgentCore runtime")
+    print(f"  Model: {config.model.model_id} ({config.model_provider})")
+    print(f"  Tools: {len(TOOLS)}")
+    print(f"  AWS:   {endpoint + ' (local emulator, not real AWS)' if endpoint else 'real AWS, region ' + env_config.aws_region}")
+    print(f"  HTTP:  {env_config.host}:{env_config.port}  POST /invocations  GET /ping")
     app.run(port=env_config.port, host=env_config.host)

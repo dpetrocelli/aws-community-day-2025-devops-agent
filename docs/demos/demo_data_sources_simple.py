@@ -4,6 +4,7 @@ Demo: Data Source Indicators
 Demonstrates clear data source indicators in tool responses
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -51,14 +52,15 @@ def demo_data_sources_simple():
     print()
     
     # Test GitHub Integration (without consent)
-    print("🐙 GitHub Integration (No Consent):")
+    print("🐙 GitHub Integration (dry run):")
     print("-" * 35)
     try:
+        # GITHUB_DRY_RUN makes the tool describe the pull request instead of creating it
+        os.environ["GITHUB_DRY_RUN"] = "true"
         result = create_optimization_pull_request(
-            "test/repo", 
-            "cost", 
-            {"changes": []}, 
-            user_consent=False
+            "test/repo",
+            "Cost optimization recommendations",
+            "Right-size the web tier and move gp2 volumes to gp3."
         )
         data_source = result.get("data_source", "Not specified")
         print(f"   Data Source: {data_source}")

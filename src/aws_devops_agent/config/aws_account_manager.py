@@ -4,6 +4,7 @@ Handles account detection, validation, and switching
 """
 
 import boto3
+from botocore.exceptions import ProfileNotFound
 import json
 import os
 from dataclasses import dataclass, field
@@ -36,11 +37,22 @@ class AWSAccountManager:
         self.current_account: Optional[AWSAccountInfo] = None
         self.session_cache: Dict[str, boto3.Session] = {}
         
+    def _new_session(self, region: str) -> boto3.Session:
+        """Session for the configured profile, falling back to the default credential chain.
+
+        With credentials only in environment variables (CI, containers, local emulator) there is
+        no "default" profile, and forcing profile_name would raise ProfileNotFound.
+        """
+        try:
+            return boto3.Session(region_name=region, profile_name=self.profile)
+        except ProfileNotFound:
+            return boto3.Session(region_name=region)
+
     def detect_current_account(self) -> Optional[AWSAccountInfo]:
         """Detect the current AWS account from credentials"""
         try:
             # Try to get caller identity
-            session = boto3.Session(region_name=self.region, profile_name=self.profile)
+            session = self._new_session(self.region)
             sts = session.client('sts')
             response = sts.get_caller_identity()
             
@@ -162,7 +174,7 @@ class AWSAccountManager:
         try:
             if account.role_arn:
                 # Try to assume role
-                session = boto3.Session(region_name=account.region, profile_name=self.profile)
+                session = self._new_session(account.region)
                 sts = session.client('sts')
                 response = sts.assume_role(
                     RoleArn=account.role_arn,
@@ -191,7 +203,7 @@ class AWSAccountManager:
             
             else:
                 # Use current credentials
-                session = boto3.Session(region_name=account.region, profile_name=self.profile)
+                session = self._new_session(account.region)
                 sts = session.client('sts')
                 caller_identity = sts.get_caller_identity()
                 
@@ -221,7 +233,7 @@ class AWSAccountManager:
         try:
             if account.role_arn:
                 # Assume role
-                session = boto3.Session(region_name=account.region, profile_name=self.profile)
+                session = self._new_session(account.region)
                 sts = session.client('sts')
                 response = sts.assume_role(
                     RoleArn=account.role_arn,
@@ -240,7 +252,7 @@ class AWSAccountManager:
             
             else:
                 # Use current credentials
-                session = boto3.Session(region_name=account.region, profile_name=self.profile)
+                session = self._new_session(account.region)
                 self.session_cache[account_id] = session
                 return session
         

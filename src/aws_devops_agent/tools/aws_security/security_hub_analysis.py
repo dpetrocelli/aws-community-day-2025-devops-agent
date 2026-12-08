@@ -189,14 +189,15 @@ def analyze_security_posture(
         security_hub = boto3.client('securityhub')
         
         # Get all active findings
-        response = security_hub.get_findings(
+        # GetFindings accepts at most 100 results per call, so page up to 1000
+        findings = []
+        for page in security_hub.get_paginator('get_findings').paginate(
             Filters={
                 'RecordState': [{'Value': 'ACTIVE', 'Comparison': 'EQUALS'}]
             },
-            MaxResults=1000
-        )
-        
-        findings = response.get('Findings', [])
+            PaginationConfig={'MaxItems': 1000, 'PageSize': 100}
+        ):
+            findings.extend(page.get('Findings', []))
         
         # Filter by account and region if specified
         if account_id:

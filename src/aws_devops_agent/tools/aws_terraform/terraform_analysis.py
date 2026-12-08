@@ -131,7 +131,7 @@ def analyze_terraform_project(project_path: str, environment: str = "production"
                 "Address security findings",
                 "Use this analysis for budget planning"
             ],
-            "data_source": "Terraform Plan JSON + AWS Pricing API via MCP servers",
+            "data_source": "Terraform plan JSON + static us-east-1 on-demand price table (estimate)",
             # CONTEXT FOR LLM OPTIMIZATION
             "optimization_context": {
                 "total_monthly_cost": cost_analysis.get("total_monthly_cost", "$0.00"),
@@ -934,7 +934,7 @@ def _calculate_terraform_costs_via_mcp(resources: List[Dict[str, Any]], environm
             "cost_by_resource": cost_by_resource,
             "region": region,
             "currency": "USD",
-            "data_source": "AWS Pricing API via MCP"
+            "data_source": "Static us-east-1 on-demand price table (estimate)"
         }
         
     except Exception as e:
@@ -977,70 +977,102 @@ def _extract_aws_service_from_resource_type(resource_type: str) -> str:
     return "Other"
 
 
+# Approximate us-east-1 on-demand list prices (USD/hour, Linux / MySQL single-AZ) for the
+# ".large" size of each family. Other sizes are derived with the usual size multipliers.
+# This static table is the estimate used for plan analysis; for exact, current prices ask
+# the agent for get_real_aws_pricing (AWS Pricing API).
+_HOURS_PER_MONTH = 730
+_SIZE_MULTIPLIER = {
+    "nano": 1 / 16, "micro": 1 / 8, "small": 1 / 4, "medium": 1 / 2, "large": 1,
+    "xlarge": 2, "2xlarge": 4, "4xlarge": 8, "8xlarge": 16, "12xlarge": 24,
+    "16xlarge": 32, "24xlarge": 48,
+}
+_EC2_LARGE_HOURLY = {
+    "t3": 0.0832, "t3a": 0.0752, "t4g": 0.0672,
+    "m5": 0.096, "m5a": 0.086, "m6i": 0.096, "m6g": 0.077, "m7i": 0.1008, "m7g": 0.0816,
+    "c5": 0.085, "c6i": 0.085, "c6g": 0.068, "c7g": 0.0725,
+    "r5": 0.126, "r6i": 0.126, "r6g": 0.1008, "r7g": 0.1071,
+}
+_RDS_LARGE_HOURLY = {
+    "db.t3": 0.136, "db.t4g": 0.129,
+    "db.m5": 0.171, "db.m6i": 0.171, "db.m6g": 0.152,
+    "db.r5": 0.24, "db.r6i": 0.24, "db.r6g": 0.215,
+}
+_EBS_GB_MONTH = {"gp2": 0.10, "gp3": 0.08, "io1": 0.125, "io2": 0.125, "st1": 0.045, "sc1": 0.015, "standard": 0.05}
+_RDS_STORAGE_GB_MONTH = {"gp2": 0.115, "gp3": 0.115, "io1": 0.125, "io2": 0.125, "standard": 0.10}
+_DEFAULT_EC2_MONTHLY = 50.0
+_DEFAULT_RDS_MONTHLY = 100.0
+
+
+def _instance_monthly_price(instance_type: str, table: Dict[str, float]) -> Optional[float]:
+    """Monthly on-demand estimate for "<family>.<size>" from a per-family .large price table."""
+    family, _, size = (instance_type or "").rpartition(".")
+    if family in table and size in _SIZE_MULTIPLIER:
+        return round(table[family] * _SIZE_MULTIPLIER[size] * _HOURS_PER_MONTH, 2)
+    return None
+
+
+def _ebs_monthly_price(size_gb: Any, volume_type: Optional[str]) -> float:
+    """Monthly storage estimate for an EBS volume."""
+    try:
+        size = float(size_gb or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return round(size * _EBS_GB_MONTH.get(volume_type or "gp3", 0.08), 2)
+
+
 def _calculate_single_resource_cost(resource_type: str, values: Dict[str, Any], region: str) -> float:
     """
-    Calculate cost for a single resource - GENERIC for any AWS resource type
+    Estimate the monthly cost of one planned resource. Resources billed by usage
+    (S3, Lambda) and free ones (VPC, subnets, security groups) count as 0.
     """
     try:
-        # S3 Resources
-        if resource_type == "aws_s3_bucket":
-            return 0.0  # Bucket creation is free, costs come from usage
-        elif resource_type == "aws_s3_object":
-            # Estimate based on file size if available, otherwise minimal cost
+        if resource_type == "aws_instance":
+            cost = _get_ec2_pricing_via_mcp(values.get("instance_type", "t3.micro"), region)
+            for device in values.get("root_block_device") or []:
+                cost += _ebs_monthly_price(device.get("volume_size"), device.get("volume_type"))
+            return round(cost, 2)
+
+        if resource_type == "aws_ebs_volume":
+            return _ebs_monthly_price(values.get("size"), values.get("type"))
+
+        if resource_type in ("aws_db_instance", "aws_rds_cluster_instance"):
+            cost = _get_rds_pricing_via_mcp(values.get("instance_class", "db.t3.micro"), region)
+            try:
+                storage_gb = float(values.get("allocated_storage") or 0)
+            except (TypeError, ValueError):
+                storage_gb = 0.0
+            cost += storage_gb * _RDS_STORAGE_GB_MONTH.get(values.get("storage_type") or "gp2", 0.115)
+            if values.get("multi_az"):
+                cost *= 2
+            return round(cost, 2)
+
+        if resource_type == "aws_s3_object":
             return 0.01  # Minimal cost for small objects
-        elif resource_type.startswith("aws_s3_"):
-            return 0.0  # Most S3 configurations are free
-            
-        # EC2 Resources  
-        elif resource_type == "aws_instance":
-            instance_type = values.get("instance_type", "t3.micro")
-            return _get_ec2_pricing_via_mcp(instance_type, region)
-            
-        # RDS Resources
-        elif resource_type.startswith("aws_db_") or resource_type.startswith("aws_rds_"):
-            instance_class = values.get("instance_class", "db.t3.micro") 
-            return _get_rds_pricing_via_mcp(instance_class, region)
-            
-        # Lambda Resources
-        elif resource_type == "aws_lambda_function":
-            return 0.0  # Pay per invocation, hard to estimate without usage
-            
-        # VPC/Networking - mostly free
-        elif resource_type.startswith("aws_vpc") or resource_type.startswith("aws_subnet"):
-            return 0.0
-            
-        # Default for unknown resource types
-        else:
-            return 0.0
-            
+
+        if resource_type == "aws_nat_gateway":
+            return round(0.045 * _HOURS_PER_MONTH, 2)
+
+        if resource_type == "aws_eip":
+            return round(0.005 * _HOURS_PER_MONTH, 2)
+
+        return 0.0
+
     except Exception as e:
         print(f"Error calculating cost for {resource_type}: {e}")
         return 0.0
 
 
 def _get_ec2_pricing_via_mcp(instance_type: str, region: str) -> float:
-    """Get EC2 pricing via MCP - placeholder for real MCP integration"""
-    # Mock pricing data - in real implementation would use MCP
-    pricing = {
-        "t3.micro": 8.76,
-        "t3.small": 17.52, 
-        "t3.medium": 35.04,
-        "t3.large": 70.08,
-        "m5.large": 87.60
-    }
-    return pricing.get(instance_type, 50.0)  # Default estimate
+    """Monthly on-demand estimate for an EC2 instance type (static us-east-1 price table)."""
+    price = _instance_monthly_price(instance_type, _EC2_LARGE_HOURLY)
+    return price if price is not None else _DEFAULT_EC2_MONTHLY
 
 
 def _get_rds_pricing_via_mcp(instance_class: str, region: str) -> float:
-    """Get RDS pricing via MCP - placeholder for real MCP integration"""
-    # Mock pricing data - in real implementation would use MCP
-    pricing = {
-        "db.t3.micro": 16.79,
-        "db.t3.small": 33.58,
-        "db.t3.medium": 67.16,
-        "db.r5.large": 175.20
-    }
-    return pricing.get(instance_class, 100.0)  # Default estimate
+    """Monthly on-demand estimate for an RDS instance class (static us-east-1 price table)."""
+    price = _instance_monthly_price(instance_class, _RDS_LARGE_HOURLY)
+    return price if price is not None else _DEFAULT_RDS_MONTHLY
 
 
 def _extract_cost_relevant_config(resource_type: str, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -1129,35 +1161,102 @@ def _generate_resource_summary(resources: List[Dict[str, Any]], plan_data: Dict[
     }
 
 
+_SENSITIVE_PORTS = {22: "SSH", 3389: "RDP", 3306: "MySQL", 5432: "PostgreSQL", 1433: "SQL Server", 6379: "Redis", 27017: "MongoDB"}
+_OPEN_CIDRS = {"0.0.0.0/0", "::/0"}
+_SEVERITY_PENALTY = {"critical": 20, "high": 10, "medium": 5, "low": 2}
+
+
+def _open_ingress_issues(address: str, rule: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Issues for one ingress rule that is open to the internet."""
+    cidrs = set(rule.get("cidr_blocks") or []) | set(rule.get("ipv6_cidr_blocks") or [])
+    for key in ("cidr_ipv4", "cidr_ipv6"):
+        if rule.get(key):
+            cidrs.add(rule[key])
+    if not cidrs & _OPEN_CIDRS:
+        return []
+
+    protocol = str(rule.get("protocol", rule.get("ip_protocol", "")))
+    from_port, to_port = rule.get("from_port"), rule.get("to_port")
+    if protocol in ("-1", "all") or from_port is None or to_port is None:
+        return [{"resource": address, "issue": "Security group allows all traffic from the internet (0.0.0.0/0)", "severity": "critical"}]
+
+    exposed = [f"{name} ({port})" for port, name in _SENSITIVE_PORTS.items() if from_port <= port <= to_port]
+    if exposed:
+        return [{"resource": address, "issue": f"Security group exposes {', '.join(exposed)} to the internet (0.0.0.0/0)", "severity": "critical"}]
+    if (from_port, to_port) not in ((80, 80), (443, 443)):
+        return [{"resource": address, "issue": f"Security group opens ports {from_port}-{to_port} to the internet (0.0.0.0/0)", "severity": "medium"}]
+    return []
+
+
 def _analyze_terraform_security_from_plan(resources: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Analyze security implications from Terraform plan"""
-    security_issues = []
-    
+    """Static security checks on the planned resources (network exposure, encryption, data protection)."""
+    security_issues: List[Dict[str, str]] = []
+    types_present = {resource["type"] for resource in resources}
+
+    def add(resource: Dict[str, Any], issue: str, severity: str) -> None:
+        security_issues.append({"resource": resource["address"], "issue": issue, "severity": severity})
+
     for resource in resources:
         resource_type = resource["type"]
-        values = resource["values"]
-        
-        # Check for public access patterns
-        if resource_type == "aws_s3_bucket_public_access_block":
+        values = resource["values"] or {}
+
+        if resource_type == "aws_security_group":
+            for rule in values.get("ingress") or []:
+                security_issues.extend(_open_ingress_issues(resource["address"], rule))
+
+        elif resource_type in ("aws_security_group_rule", "aws_vpc_security_group_ingress_rule"):
+            if resource_type == "aws_vpc_security_group_ingress_rule" or values.get("type") == "ingress":
+                security_issues.extend(_open_ingress_issues(resource["address"], values))
+
+        elif resource_type == "aws_instance":
+            for device in values.get("root_block_device") or []:
+                if device.get("encrypted") is False:
+                    add(resource, "EC2 root volume is not encrypted", "medium")
+            if values.get("associate_public_ip_address"):
+                add(resource, "EC2 instance gets a public IP address", "low")
+
+        elif resource_type == "aws_ebs_volume":
+            if values.get("encrypted") is False:
+                add(resource, "EBS volume is not encrypted", "medium")
+
+        elif resource_type == "aws_db_instance":
+            if values.get("publicly_accessible"):
+                add(resource, "RDS instance is publicly accessible", "critical")
+            if not values.get("storage_encrypted"):
+                add(resource, "RDS storage is not encrypted", "high")
+            if not values.get("backup_retention_period"):
+                add(resource, "RDS automated backups are disabled (backup_retention_period = 0)", "high")
+            if values.get("multi_az") is False:
+                add(resource, "RDS instance is single-AZ (no automatic failover)", "low")
+            if values.get("password") and not values.get("manage_master_user_password"):
+                add(resource, "RDS master password is set in the configuration; use manage_master_user_password or Secrets Manager", "high")
+
+        elif resource_type == "aws_s3_bucket":
+            if "aws_s3_bucket_public_access_block" not in types_present:
+                add(resource, "S3 bucket has no public access block", "medium")
+            if "aws_s3_bucket_server_side_encryption_configuration" not in types_present:
+                add(resource, "S3 bucket has no explicit encryption configuration", "low")
+            if "aws_s3_bucket_versioning" not in types_present:
+                add(resource, "S3 bucket versioning is not enabled", "low")
+
+        elif resource_type == "aws_s3_bucket_public_access_block":
             if not values.get("block_public_acls", True):
-                security_issues.append({
-                    "resource": resource["address"],
-                    "issue": "S3 bucket allows public ACLs",
-                    "severity": "medium"
-                })
-        
+                add(resource, "S3 bucket allows public ACLs", "medium")
+
         elif resource_type == "aws_s3_bucket_acl":
-            if values.get("acl") == "public-read":
-                security_issues.append({
-                    "resource": resource["address"], 
-                    "issue": "S3 bucket configured with public-read ACL",
-                    "severity": "high"
-                })
-    
+            if values.get("acl") in ("public-read", "public-read-write"):
+                add(resource, f"S3 bucket configured with {values.get('acl')} ACL", "high")
+
+    by_severity: Dict[str, int] = {}
+    for issue in security_issues:
+        by_severity[issue["severity"]] = by_severity.get(issue["severity"], 0) + 1
+    penalty = sum(_SEVERITY_PENALTY.get(issue["severity"], 5) for issue in security_issues)
+
     return {
         "total_issues": len(security_issues),
+        "issues_by_severity": by_severity,
         "issues": security_issues,
-        "security_score": max(0, 100 - len(security_issues) * 10)
+        "security_score": max(0, 100 - penalty),
     }
 
 

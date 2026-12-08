@@ -30,7 +30,7 @@ This agent transforms AWS DevOps operations into intelligent, automated processe
 Strands Framework          →         Bedrock Agent Core
 ┌─────────────────────────┐          ┌─────────────────────────┐
 │ AWS DevOps Agent        │    →     │ AWS Bedrock Runtime     │
-│ ├── Cost Optimization   │          │ ├── Claude Sonnet 4     │
+│ ├── Cost Optimization   │          │ ├── Claude (Bedrock)    │
 │ ├── IaC Analysis        │          │ ├── HTTP API Service    │
 │ ├── Compliance Check    │          │ └── /invocations        │
 │ ├── Multi-Account Mgmt  │          └─────────────────────────┘
@@ -119,7 +119,7 @@ cd aws-community-day-2025-devops-agent
 pip install -r requirements.txt
 
 # 3. Install AWS MCP Servers
-uvx install awslabs.cost-explorer-mcp-server@latest
+uvx install awslabs.billing-cost-management-mcp-server@latest
 uvx install awslabs.cloudwatch-mcp-server@latest
 uvx install awslabs.aws-pricing-mcp-server@latest
 

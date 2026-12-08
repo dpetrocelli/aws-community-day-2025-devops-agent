@@ -13,13 +13,12 @@ source .venv/bin/activate
 pip install --upgrade pip
 
 # Install requirements
-pip install -r requirements-production.txt
+pip install -r requirements_production.txt
 
 echo "📦 Installing AWS MCP servers..."
-uv tool install awslabs.cost-explorer-mcp-server@latest
+uv tool install awslabs.billing-cost-management-mcp-server@latest
 uv tool install awslabs.cloudwatch-mcp-server@latest
 uv tool install awslabs.aws-pricing-mcp-server@latest
-uv tool install awslabs.terraform-mcp-server@latest
 uv tool install awslabs.dynamodb-mcp-server@latest
 # Note: GitHub MCP server requires Docker (ghcr.io/github/github-mcp-server)
 

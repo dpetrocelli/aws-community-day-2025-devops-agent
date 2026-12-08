@@ -6,7 +6,7 @@ The AWS DevOps Agent is a production-ready AI-powered automation tool that trans
 
 **Core Architecture:**
 - **Strands Framework** for AI orchestration
-- **Bedrock Agent Core** for sophisticated reasoning with Claude Sonnet 4
+- **Bedrock Agent Core** for sophisticated reasoning with Claude on Amazon Bedrock
 - **Official AWS MCP Servers** for real-time data access
 - **GitHub Integration** for automated infrastructure improvements
 - **Multi-Account Support** for enterprise operations
@@ -147,10 +147,10 @@ Watch automated examples to learn capabilities.
 ### Multi-Account Management Tools
 
 **Cross-Account Operations**
-- `list_cross_account_resources` - Resource discovery across accounts
-- `execute_cross_account_operation` - Multi-account operations
+- `list_cross_account_resources` - Live inventory (EC2, EBS, RDS, S3, Lambda) across accounts, through the roles in `CROSS_ACCOUNT_ROLES`
+- `execute_cross_account_operation` - `validate_access` (read-only) and `tag_resources` (dry run unless `ALLOW_CROSS_ACCOUNT_WRITES=true`)
 - `generate_multi_account_report` - Organization-wide reporting
-- `monitor_cross_account_compliance` - Cross-account compliance monitoring
+- `monitor_cross_account_compliance` - SOC2/HIPAA/PCI-DSS/ISO27001 technical checks per account and region
 
 **Account Management**
 - Interactive account selection and switching
@@ -246,7 +246,7 @@ All files are automatically timestamped to prevent overwrites:
 **Required for Production:**
 ```bash
 export AWS_REGION=us-east-1
-export BEDROCK_MODEL_ID=claude-3.5-sonnet
+export BEDROCK_MODEL_ID=claude-sonnet-5.5
 export PORT=8080
 export HOST=0.0.0.0
 ```

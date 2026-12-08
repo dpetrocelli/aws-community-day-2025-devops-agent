@@ -5,6 +5,7 @@ Terraform and CloudFormation analysis with best practices validation
 
 import json
 import os
+import re
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 from pathlib import Path
@@ -46,7 +47,7 @@ def analyze_terraform_configuration(config_path: str, environment: str = "produc
         }
         
         # Find all .tf files
-        tf_files = list(Path(config_path).rglob("*.tf"))
+        tf_files = [f for f in Path(config_path).rglob("*.tf") if ".terraform" not in f.parts]
         
         if not tf_files:
             return {
@@ -260,8 +261,14 @@ def generate_iac_best_practices_report(project_path: str, iac_tool: str = "terra
 
 
 # Helper functions
+_LARGE_INSTANCE_PATTERN = re.compile(
+    r'(?:instance_type|instance_class)\s*=\s*"((?:db\.)?[a-z0-9]+\.(?:\d*xlarge|large))"'
+)
+_HARDCODED_SECRET_PATTERN = re.compile(r'^\s*(password|secret_key|access_key|token)\s*=\s*"[^"$]+"', re.MULTILINE)
+
+
 def _analyze_terraform_file(filename: str, content: str, environment: str) -> Dict[str, Any]:
-    """Analyze individual Terraform file"""
+    """Static, text-based checks on one Terraform file (no terraform binary needed)."""
     analysis = {
         "findings": [],
         "recommendations": [],
@@ -269,40 +276,78 @@ def _analyze_terraform_file(filename: str, content: str, environment: str) -> Di
         "security_issues": [],
         "best_practices": []
     }
-    
-    # Check for common patterns and issues
-    if "aws_instance" in content:
-        # Check for instance type optimization
-        if "t3.large" in content or "m5.large" in content:
-            analysis["cost_optimizations"].append({
-                "file": filename,
-                "resource_type": "aws_instance",
-                "issue": "Large instance type detected",
-                "recommendation": "Consider using smaller instance types if workload permits",
-                "monthly_savings": 50.0,
-                "priority": "medium"
-            })
-    
-    # Check for security group rules
-    if "aws_security_group_rule" in content and "0.0.0.0/0" in content:
+
+    def security(resource_type: str, issue: str, recommendation: str, severity: str) -> None:
         analysis["security_issues"].append({
             "file": filename,
-            "resource_type": "aws_security_group_rule",
-            "issue": "Overly permissive security group rule",
-            "recommendation": "Restrict source IP ranges to minimum required",
-            "severity": "high",
-            "priority": "critical"
+            "resource_type": resource_type,
+            "issue": issue,
+            "recommendation": recommendation,
+            "severity": severity,
+            "priority": "critical" if severity in ("critical", "high") else "medium",
         })
-    
-    # Check for missing tags
-    if "aws_" in content and "tags" not in content:
+
+    # Cost: large instance types and previous-generation volumes
+    for instance_type in sorted(set(_LARGE_INSTANCE_PATTERN.findall(content))):
+        analysis["cost_optimizations"].append({
+            "file": filename,
+            "resource_type": "aws_db_instance" if instance_type.startswith("db.") else "aws_instance",
+            "issue": f"Large instance type detected: {instance_type}",
+            "recommendation": "Check utilization and consider a smaller size, Graviton, Savings Plans or Reserved Instances",
+            "monthly_savings": 50.0,
+            "priority": "medium"
+        })
+    if re.search(r'(?:volume_type|storage_type|\btype)\s*=\s*"gp2"', content):
+        analysis["cost_optimizations"].append({
+            "file": filename,
+            "resource_type": "aws_ebs_volume",
+            "issue": "gp2 volumes detected",
+            "recommendation": "Migrate gp2 volumes to gp3 (about 20% cheaper per GB, with baseline 3000 IOPS)",
+            "monthly_savings": 0.0,
+            "priority": "medium"
+        })
+
+    # Security: network exposure, encryption, credentials
+    if re.search(r'aws_security_group|aws_vpc_security_group_ingress_rule', content) and re.search(r'"(0\.0\.0\.0/0|::/0)"', content):
+        if "ingress" in content:
+            security(
+                "aws_security_group",
+                "Security group ingress open to the internet (0.0.0.0/0)",
+                "Restrict source IP ranges to the minimum required; never expose SSH, RDP or database ports",
+                "high",
+            )
+    if re.search(r'publicly_accessible\s*=\s*true', content):
+        security("aws_db_instance", "Database is publicly accessible",
+                 "Set publicly_accessible = false and reach the database through private subnets", "critical")
+    if re.search(r'(?:storage_encrypted|encrypted)\s*=\s*false', content):
+        security("storage", "Storage encryption explicitly disabled",
+                 "Enable encryption at rest (encrypted / storage_encrypted = true)", "high")
+    if _HARDCODED_SECRET_PATTERN.search(content):
+        security("credentials", "Hardcoded credential in the configuration",
+                 "Use manage_master_user_password, Secrets Manager or SSM Parameter Store", "high")
+    if re.search(r'backup_retention_period\s*=\s*0\b', content):
+        security("aws_db_instance", "Database backups are disabled",
+                 "Set backup_retention_period to at least 7 days", "high")
+    if 'resource "aws_s3_bucket"' in content and "aws_s3_bucket_public_access_block" not in content:
+        security("aws_s3_bucket", "S3 bucket without a public access block",
+                 "Add aws_s3_bucket_public_access_block with all four settings enabled", "medium")
+
+    # Best practices
+    if 'resource "aws_' in content and "tags" not in content:
         analysis["best_practices"].append({
             "file": filename,
             "issue": "Missing resource tags",
             "recommendation": "Add consistent tagging for resource management and cost allocation",
             "priority": "medium"
         })
-    
+    if "terraform {" in content and "backend " not in content and "required_providers" in content:
+        analysis["best_practices"].append({
+            "file": filename,
+            "issue": "No remote state backend configured",
+            "recommendation": "Store state remotely (for example S3 with locking) instead of local state",
+            "priority": "medium"
+        })
+
     return analysis
 
 

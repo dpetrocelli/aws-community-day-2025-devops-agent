@@ -23,11 +23,68 @@
 This agent transforms AWS DevOps operations into intelligent, automated processes:
 
 - **Real-time cost optimization** with AWS Pricing API integration
-- **Infrastructure as Code analysis** for Terraform and CloudFormation  
+- **Infrastructure as Code analysis** for Terraform, CloudFormation and CDK
 - **Security and compliance validation** (SOC2, HIPAA, PCI-DSS, ISO27001)
 - **Multi-account AWS operations** across organizations
 - **GitHub MCP integration** with repository management and PR automation
 - **Document generation** with automatic report creation in organized folders
+
+## 🎤 What the talk showed → how to reproduce it
+
+Every demo from the talk, the command that reproduces it, and whether it runs in
+**local mode**: an AWS emulator in Docker plus a local model through Ollama, so no AWS
+account, no Bedrock access and no GitHub token are needed. Local mode was checked with
+the moto emulator and `qwen3.5:9b` (December 2026).
+
+Set up once:
+
+```bash
+make setup                         # virtualenv + dependencies
+make local-up && make local-seed   # emulator with a small, wasteful, insecure "account"
+ollama pull qwen3:8b               # or pass OLLAMA_MODEL=<a tool-calling model you have>
+```
+
+Then run any row. The *AWS account* column is the same prompt against your real account
+and Bedrock; the *Local mode* column runs it against the emulator.
+
+| # | What the talk showed | AWS account + Bedrock | Local mode (emulator + Ollama) | Local status |
+|---|---|---|---|---|
+| 1 | **Chat about the account**: "Analyze my AWS costs for the last 30 days" → total spend, top services, savings | `make run`, then type the prompt. One shot: `make example TYPE=cost` | `make local-demo LOCAL_QUERY="Analyze my AWS costs for the last 30 days"` | ⚠️ Partial. The agent runs and reports the unused resources seeded in the emulator, but emulators have no billing data, so Cost Explorer answers $0 and the agent says so. Spend and top services need a real account |
+| 2 | **Terraform repo + pull request**: analyze a Terraform repository and open a PR with cost recommendations | `make run`, then: `Analyze my Terraform repository in examples/terraform-demo for best practices - Create a pull request in <owner>/<repo> with cost optimization recommendations` and answer `yes` | `make local-demo AGENT_CONFIRM=yes LOCAL_QUERY="Analyze my Terraform repository in examples/terraform-demo for best practices - Create a pull request in your-org/your-repo with cost optimization recommendations"` | ✅ Works as a dry run. The agent analyzes the plan and prices, then describes the branch, file and pull request it would create; nothing is sent to GitHub. Slow on a small model (3 to 6 minutes). A real PR needs `GITHUB_PERSONAL_ACCESS_TOKEN` |
+| 3 | **Terraform validation**: "Validate my Terraform configuration" | `make example TYPE=terraform-validate` | `make local-demo LOCAL_QUERY="Validate my Terraform configuration in examples/terraform-demo"` | ✅ Works. Needs the `terraform` CLI and network access for `terraform init`. The plan analysis (`make example TYPE=terraform`) needs neither: it reads the versioned plan and finds 14 planted issues |
+| 4 | **CDK report**: "Generate a CDK optimization report for my project" → file in `reports/` | `make example TYPE=cdk` | `make local-demo LOCAL_QUERY="Generate a CDK optimization report for my project in examples/cdk-demo"` | ✅ Works. Writes `reports/cdk-analysis/*.md`. Without the CDK CLI it analyzes the versioned `cdk.out` template instead of running `cdk synth` |
+| 5 | **Security pull request**: "Create a pull request with security improvements" | `make query AGENT_CONFIRM=yes QUERY="Create a pull request in <owner>/<repo> with security improvements for the Terraform project in examples/terraform-demo"` | `make local-demo AGENT_CONFIRM=yes LOCAL_QUERY="Create a pull request in your-org/your-repo with security improvements for the Terraform project in examples/terraform-demo"` | ✅ Works as a dry run, same as row 2: it finds the 14 planted issues and prepares the PR with the fixes |
+| 6 | **Repository tour**: project layout and `make help` | `make help` | `make help` | ✅ Works |
+| 7 | **AgentCore**: `make agentcore-test-local`, `agentcore-configure`, `agentcore-deploy` (not run on stage), `agentcore-status` | See [AgentCore Deployment Guide](docs/AGENTCORE_DEPLOYMENT_GUIDE.md) | See the guide: `make agentcore-test-local` is the path without AWS | See the guide |
+
+Features named on the slides, beyond the live demos:
+
+| Feature | AWS account + Bedrock | Local mode | Local status |
+|---|---|---|---|
+| Compliance against SOC2, HIPAA, PCI-DSS, ISO27001 | `make example TYPE=compliance` | `make local-demo LOCAL_QUERY="Check my AWS infrastructure for SOC2 compliance"` | ✅ Works. Live checks against the emulator: 6 of 6 SOC2 controls fail on the seeded account (SSH/RDP open, unencrypted volumes, public bucket, no TLS-only bucket policy, no CloudTrail, no root MFA) |
+| Security posture (Security Hub, Config, Inspector, Trusted Advisor) | `make example TYPE=security` | `make local-demo LOCAL_QUERY="Review the security findings in this account"` | ⚠️ Partial. Security Hub findings come from the emulator. moto does not implement the Config compliance and Trusted Advisor calls; the agent reports those as unavailable |
+| Multi-account view of the organization | `make example TYPE=multi-account` | `make local-demo LOCAL_QUERY="Generate a multi-account cost report for my organization"` | ⚠️ Partial. The organization and its accounts come from the emulator, but the seed has one account and costs are $0 (no billing data in emulators) |
+| Report generation ("...and write me a report for management") | `make example TYPE=report` | `make local-demo LOCAL_QUERY="Generate a cost analysis report for my AWS infrastructure"` | ✅ Works. Writes `reports/cost-analysis/*.md`. The cost figures are $0 for the same reason as demo 1; the unused resources are real |
+| MCP servers (AWS billing, pricing, CloudWatch, GitHub) | `make mcp-install`, `make mcp-check`, `make mcp-test` | Off by default (`MCP_DISABLED=true`): the tools call the emulator with boto3. `LOCAL_MCP=1` turns them on | ➖ Not exercised locally: the AWS MCP servers need real AWS endpoints |
+
+Notes:
+
+- **Pull requests are never opened by accident.** A prompt that asks for one is refused
+  until you confirm (`yes` in interactive mode, `AGENT_CONFIRM=yes` for one query).
+  Without `GITHUB_PERSONAL_ACCESS_TOKEN`, or with `GITHUB_DRY_RUN=true`, the agent only
+  describes the branch, file and pull request it would create. `make example TYPE=pr`
+  is that rehearsal. For a real one, use a repository you can throw away first.
+  Details: [GitHub MCP Integration](docs/GITHUB_MCP_INTEGRATION.md).
+- **Demo projects** live in [`examples/`](examples/): a Terraform project and a CDK app,
+  both insecure and oversized on purpose. Name your own path in the prompt to analyze
+  your project.
+- **Small local models are less reliable than Claude on Bedrock.** They sometimes stop
+  after announcing a step instead of calling the tool; run the query again or use a
+  larger model (`OLLAMA_MODEL=...`). Reasoning models also spend output tokens on
+  thinking: if a long request ends with "maximum token limit", raise
+  `OLLAMA_MAX_TOKENS` (default 8192).
+- The scripted demos in [`docs/demos/`](docs/demos/) call the tools directly, without a
+  model: `PYTHONPATH=src .venv/bin/python docs/demos/demo_terraform_analysis.py`.
 
 ## 🏗️ Architecture
 
@@ -35,7 +92,7 @@ This agent transforms AWS DevOps operations into intelligent, automated processe
 Strands Framework          →         Bedrock Agent Core
 ┌─────────────────────────┐          ┌─────────────────────────┐
 │ AWS DevOps Agent        │    →     │ AWS Bedrock Runtime     │
-│ ├── Cost Optimization   │          │ ├── Claude Sonnet 4     │
+│ ├── Cost Optimization   │          │ ├── Claude (Bedrock)    │
 │ ├── IaC Analysis        │          │ ├── HTTP API Service    │
 │ ├── Compliance Check    │          │ └── /invocations        │
 │ ├── Multi-Account Mgmt  │          └─────────────────────────┘
@@ -47,7 +104,6 @@ Strands Framework          →         Bedrock Agent Core
     │ ├── Pricing        │
     │ ├── DynamoDB       │
     │ ├── Cost Explorer  │
-    │ ├── Terraform      │
     │ ├── CloudWatch     │
     │ └── GitHub         │
     └────────────────────┘
@@ -61,14 +117,15 @@ aws-community-day-2025-devops-agent/
 ├── pyproject.toml                   # 📦 Modern Python configuration  
 ├── requirements.txt                 # 📋 Production dependencies
 ├── requirements_dev.txt             # 🔧 Development dependencies
-├── .env.example                     # 🔐 Environment template
+├── examples/                        # 🧪 Demo Terraform project and CDK app
 │
 ├── src/aws_devops_agent/           # 📂 Main package (modern src/ layout)
 │   ├── __init__.py
 │   ├── main.py                     # Core agent implementation
 │   ├── config/                     # ⚙️ Configuration management
-│   │   ├── __init__.py
-│   │   └── app_config.py
+│   │   ├── .env.example            # 🔐 Environment template
+│   │   ├── env_config.py           # Model, region and MCP settings
+│   │   └── safety_config.py
 │   ├── tools/                      # 🛠️ Organized AWS DevOps tools
 │   │   ├── __init__.py
 │   │   ├── aws_cost/              # 💰 Cost optimization
@@ -100,7 +157,7 @@ aws-community-day-2025-devops-agent/
 ├── tests/                         # 🧪 Organized testing
 │   ├── unit/                      # Unit tests
 │   ├── integration/               # Integration tests
-│   └── fixtures/                  # Test fixtures
+│   └── cdk/, terraform/, security/, document_generation/
 └── docs/                          # 📚 Documentation
     ├── APP_INFO.md
     └── APP_USAGE.md               # 📖 Comprehensive usage guide
@@ -112,9 +169,8 @@ aws-community-day-2025-devops-agent/
 
 ### Prerequisites
 - Python 3.10+
-- AWS credentials configured
-- Strands SDK access
-- uv package manager
+- uv package manager (runs the AWS MCP servers)
+- AWS credentials with Amazon Bedrock model access, **or** Docker + Ollama for local mode (no AWS account)
 
 ### **🚀 EASY WAY (Recommended)**
 ```bash
@@ -141,8 +197,8 @@ pip install -r requirements.txt
 make mcp-install
 
 # 5. Configure environment
-cp .env.example .env
-# Edit .env with your AWS credentials
+cp src/aws_devops_agent/config/.env.example src/aws_devops_agent/config/.env
+# Edit it: region, model, optional GitHub token
 
 # 6. Run the agent
 PYTHONPATH=src python main.py --mode interactive
@@ -166,13 +222,21 @@ make mcp-install       # Install AWS MCP servers + GitHub MCP server
 make mcp-test          # Test MCP server connections
 
 # Development & Testing
-make test              # Run core tests (unit + document generation)
+make test              # Run all offline tests (no AWS account, no network)
 make test-integration  # Run integration tests (requires GitHub config)
 make format            # Format code
 
 # Examples & Demos
 make example TYPE=cost # Run cost analysis example
-make example TYPE=iac  # Run IaC analysis example
+make example TYPE=terraform  # Analyze examples/terraform-demo
+make example TYPE=cdk  # CDK report for examples/cdk-demo
+make example TYPE=pr   # Pull request rehearsal (dry run, nothing sent to GitHub)
+
+# Local mode (no AWS account)
+make local-up && make local-seed   # Start and seed the AWS emulator
+make local-demo        # One query with a local Ollama model
+make local-run         # Interactive agent against the emulator
+make local-down        # Stop the emulator
 ```
 
 ## 💬 Example Conversations
@@ -224,51 +288,39 @@ Start with t3.medium for cost efficiency. Upgrade to m5.large when:
 
 ## 🛠️ Advanced Usage
 
-### Multi-Account Analysis
+### From Python
 ```python
-# Analyze costs across multiple AWS accounts
-agent = DevOpsAgent()
-await agent.analyze_infrastructure_costs(account_id="123456789012")
+import asyncio
+from aws_devops_agent.main import AWSDevOpsAgentV2
+
+agent = AWSDevOpsAgentV2(session_id="new", interactive_account_selection=False)
+print(asyncio.run(agent.chat(
+    "Compare EC2 costs between us-east-1, eu-west-1 and ap-southeast-1 "
+    "for an m5.large instance running 24/7."
+)))
+
+# Write actions (pull requests, pushes, deploys) are refused unless confirmed:
+asyncio.run(agent.chat("Create a pull request in my-org/infra with the fixes", confirmed=True))
 ```
 
-### Custom Pricing Queries
-```python
-# Compare pricing across regions
-response = await agent.chat("""
-Compare EC2 costs between us-east-1, eu-west-1, and ap-southeast-1 
-for a m5.large instance running 24/7. Include data transfer costs.
-""")
+### As a CLI
+```bash
+pip install -e .
+aws-devops-agent --mode interactive
+aws-devops-agent --query "Find unused resources in us-east-1" --no-account-selection --session-id new
 ```
 
 ## 🚀 Deployment
 
-### Local Development
+Development commands:
+
 ```bash
-# Development mode
-python main.py --mode interactive
-
-# Run tests
-pytest tests/
-
-# Code formatting
-black src/ tests/
-isort src/ tests/
-
-# Type checking  
-mypy src/
+make test       # offline tests
+make format     # black + isort
 ```
 
-### Production Deployment
-```bash
-# Install as package
-pip install -e .
-
-# Use CLI command
-aws-devops-agent --mode interactive
-
-# Bedrock Agent Core deployment
-python deployment/bedrock/app.py
-```
+Production deployment on Amazon Bedrock AgentCore is covered step by step in the
+[AgentCore Deployment Guide](docs/AGENTCORE_DEPLOYMENT_GUIDE.md).
 
 ## 🔧 Configuration
 
@@ -304,29 +356,21 @@ export BEDROCK_REGION=us-east-1
 
 ## 🧪 Testing
 
-### Test Results
-- ✅ **Strands SDK**: Installed and functioning (v1.7.0)
-- ✅ **Bedrock Agent Core**: Available (v0.1.2)  
-- ✅ **MCP Protocol**: Working (v1.13.1)
-- ✅ **AWS Configuration**: Loaded correctly (us-east-1)
-- ✅ **All Tools**: Cost, Compliance, Multi-Account, GitHub, IaC tools ready
+The suite is offline: `tests/conftest.py` hides AWS and GitHub credentials, so nothing
+reaches a real account. It runs on every push and pull request
+(`.github/workflows/tests.yml`).
 
-### Running Tests
 ```bash
-# Run all tests
-pytest tests/
-
-# Run specific test categories
-pytest tests/unit/
-pytest tests/integration/
-
-# Interactive testing
-python tests/interactive_test.py
+make test        # all offline tests
+make test-all    # also the live ones (uses your AWS and GitHub configuration)
 ```
+
+Tested with strands-agents 1.69, bedrock-agentcore 1.30, mcp 2.3 and boto3 1.44 on
+Python 3.12. The offline suite also passes on Python 3.10.
 
 ## 🤝 Contributing
 
-This is a demonstration project for AWS re:Invent presentation. The architecture shows how to combine:
+This is a demonstration project from an AWS Community Day talk. The architecture shows how to combine:
 - **Modern Python practices** with industry standards
 - **Strands SDK** for AI orchestration
 - **Official AWS MCP Servers** for real-time data
@@ -336,9 +380,9 @@ This is a demonstration project for AWS re:Invent presentation. The architecture
 ## 📋 Requirements
 
 - **Python 3.10+**
-- **Strands SDK** (requires access)
-- **AWS credentials** configured
-- **uv package manager** (installs automatically)
+- **Strands Agents SDK** (open source, installed by `make setup`)
+- **AWS credentials** with Bedrock model access, or Docker + Ollama for local mode
+- **uv package manager**
 
 ## 📚 Additional Documentation
 

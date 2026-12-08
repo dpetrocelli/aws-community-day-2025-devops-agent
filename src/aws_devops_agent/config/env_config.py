@@ -25,13 +25,17 @@ class AWSMCPConfig:
     
     pricing_server: str = "awslabs.aws-pricing-mcp-server@latest"
     dynamodb_server: str = "awslabs.dynamodb-mcp-server@latest"
-    cost_explorer_server: str = "awslabs.cost-explorer-mcp-server@latest"
-    terraform_server: str = "awslabs.terraform-mcp-server@latest"
+    # awslabs.cost-explorer-mcp-server was superseded by the billing and cost management server
+    cost_explorer_server: str = "awslabs.billing-cost-management-mcp-server@latest"
+    # awslabs.terraform-mcp-server was retired (see hashicorp/terraform-mcp-server); opt in
+    # with TERRAFORM_MCP_COMMAND
+    terraform_server: str = ""
     github_server: str = "github.github-mcp-server@latest"
     cloudwatch_server: str = "awslabs.cloudwatch-mcp-server@latest"
     
     # MCP Configuration
     timeout: int = 30
+    startup_timeout: int = 60
     max_workers: int = 10
 
 
@@ -44,6 +48,10 @@ class AWSDevOpsConfig:
     
     # AWS MCP Configuration
     mcp: AWSMCPConfig
+
+    # Model provider: "bedrock" (default) or "ollama" (local model, no AWS account needed)
+    model_provider: str = "bedrock"
+    ollama_host: str = "http://localhost:11434"
 
     # AWS Configuration
     aws_region: str = "us-east-1"
@@ -65,15 +73,33 @@ class AWSDevOpsConfig:
 class ConfigManager:
     """Manages AWS DevOps Agent configuration."""
 
+    # Bedrock cross-region (US) inference profile IDs, checked against the Amazon Bedrock
+    # model cards (https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)
+    # in December 2026. All of them are in "Active" lifecycle state.
     AVAILABLE_MODELS = {
-        "claude-4": BedrockModelConfig(
-            model_id="us.anthropic.claude-sonnet-4-20250514-v1:0",
+        "claude-sonnet-5.5": BedrockModelConfig(
+            model_id="us.anthropic.claude-sonnet-5-5",
             max_tokens=4000,
             temperature=0.1,
         ),
-        "claude-3.5-sonnet": BedrockModelConfig(
-            model_id="us.anthropic.claude-3-5-sonnet-20241022-v2:0",
-            max_tokens=3000,
+        "claude-haiku-5.5": BedrockModelConfig(
+            model_id="us.anthropic.claude-haiku-5-5",
+            max_tokens=4000,
+            temperature=0.1,
+        ),
+        "claude-opus-5.5": BedrockModelConfig(
+            model_id="us.anthropic.claude-opus-5-5",
+            max_tokens=4000,
+            temperature=0.1,
+        ),
+        "claude-sonnet-4.6": BedrockModelConfig(
+            model_id="us.anthropic.claude-sonnet-4-6",
+            max_tokens=4000,
+            temperature=0.1,
+        ),
+        "claude-haiku-4.5": BedrockModelConfig(
+            model_id="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            max_tokens=4000,
             temperature=0.1,
         ),
         "nova-micro": BedrockModelConfig(
@@ -86,25 +112,77 @@ class ConfigManager:
             max_tokens=3000, 
             temperature=0.1
         ),
+        "nova-pro": BedrockModelConfig(
+            model_id="us.amazon.nova-pro-v1:0",
+            max_tokens=3000,
+            temperature=0.1
+        ),
+        "nova-2-lite": BedrockModelConfig(
+            model_id="us.amazon.nova-2-lite-v1:0",
+            max_tokens=3000,
+            temperature=0.1
+        ),
     }
 
-    DEFAULT_MODEL = "claude-3.5-sonnet"
+    DEFAULT_MODEL = "claude-sonnet-5.5"
+
+    # Friendly names used by earlier versions of this project. The models behind them
+    # reached end-of-life on Bedrock (Claude 3.5 Sonnet v2: Nov 2026, Claude Sonnet 4:
+    # Oct 2026), so they now resolve to their successors.
+    DEPRECATED_ALIASES = {
+        "claude-3.5-sonnet": "claude-sonnet-5.5",
+        "claude-4": "claude-sonnet-4.6",
+    }
+
+    SUPPORTED_PROVIDERS = ("bedrock", "ollama")
+    DEFAULT_OLLAMA_MODEL = "qwen3:8b"
+    DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+
+    @classmethod
+    def resolve_model(cls, name: Optional[str]) -> BedrockModelConfig:
+        """Resolve a friendly name, a deprecated alias or a raw Bedrock model ID."""
+        if not name:
+            return cls.AVAILABLE_MODELS[cls.DEFAULT_MODEL]
+        name = cls.DEPRECATED_ALIASES.get(name, name)
+        if name in cls.AVAILABLE_MODELS:
+            return cls.AVAILABLE_MODELS[name]
+        if "." in name and (" " not in name):
+            # Looks like a full Bedrock model / inference profile ID: use it as is
+            return BedrockModelConfig(model_id=name)
+        return cls.AVAILABLE_MODELS[cls.DEFAULT_MODEL]
 
     def load_config(self) -> AWSDevOpsConfig:
         """Load configuration from environment using centralized config."""
         # Use centralized environment configuration
         env_config = get_env_config(strict_validation=False)  # Allow defaults for interactive mode
-        
-        # Map to legacy config structure
-        model_name = os.getenv("STRANDS_MODEL", self.DEFAULT_MODEL)
-        model_config = self.AVAILABLE_MODELS.get(model_name, self.AVAILABLE_MODELS[self.DEFAULT_MODEL])
+
+        provider = os.getenv("MODEL_PROVIDER", "bedrock").strip().lower() or "bedrock"
+        if provider not in self.SUPPORTED_PROVIDERS:
+            raise ValueError(
+                f"Unsupported MODEL_PROVIDER '{provider}'. Use one of: {', '.join(self.SUPPORTED_PROVIDERS)}"
+            )
+
+        if provider == "ollama":
+            model_config = BedrockModelConfig(
+                model_id=os.getenv("OLLAMA_MODEL", self.DEFAULT_OLLAMA_MODEL),
+                # Reasoning models spend output tokens on thinking before the tool call or
+                # the answer: 4000 was not enough for multi-step requests (report, then PR)
+                max_tokens=int(os.getenv("OLLAMA_MAX_TOKENS", "8192")),
+                temperature=0.1,
+            )
+        else:
+            # STRANDS_MODEL (interactive agent) wins over BEDROCK_MODEL_ID (AgentCore runtime)
+            model_config = self.resolve_model(os.getenv("STRANDS_MODEL") or os.getenv("BEDROCK_MODEL_ID"))
 
         return AWSDevOpsConfig(
             model=model_config,
             mcp=AWSMCPConfig(
                 timeout=env_config.mcp_timeout,
+                startup_timeout=env_config.mcp_startup_timeout,
                 max_workers=env_config.mcp_max_workers
             ),
+            model_provider=provider,
+            ollama_host=os.getenv("OLLAMA_HOST", self.DEFAULT_OLLAMA_HOST),
             aws_region=env_config.aws_region,
             aws_profile=env_config.aws_profile,
             log_level=env_config.log_level,
@@ -135,6 +213,7 @@ class EnvironmentConfig:
     
     # MCP Configuration
     mcp_timeout: int = 30
+    mcp_startup_timeout: int = 60
     mcp_max_workers: int = 10
     
     # Multi-Account Support
@@ -157,7 +236,7 @@ class EnvironmentConfig:
         # Required variables (no defaults)
         required_vars = {
             'AWS_REGION': 'AWS region (e.g., us-east-1)',
-            'BEDROCK_MODEL_ID': 'Bedrock model ID (e.g., claude-3.5-sonnet)',
+            'BEDROCK_MODEL_ID': 'Bedrock model ID (e.g., claude-sonnet-5.5)',
             'PORT': 'Server port (e.g., 8080)',
             'HOST': 'Server host (e.g., 0.0.0.0 or localhost)'
         }
@@ -179,7 +258,7 @@ class EnvironmentConfig:
         config = cls(
             # Required
             aws_region=os.getenv('AWS_REGION', 'us-east-1'),
-            bedrock_model_id=os.getenv('BEDROCK_MODEL_ID', 'claude-3.5-sonnet'),
+            bedrock_model_id=os.getenv('BEDROCK_MODEL_ID', ConfigManager.DEFAULT_MODEL),
             port=int(os.getenv('PORT', '8080')),
             host=os.getenv('HOST', '0.0.0.0'),
             
@@ -191,6 +270,7 @@ class EnvironmentConfig:
             
             # MCP Configuration
             mcp_timeout=int(os.getenv('MCP_TIMEOUT', '30')),
+            mcp_startup_timeout=int(os.getenv('MCP_STARTUP_TIMEOUT', '60')),
             mcp_max_workers=int(os.getenv('MCP_MAX_WORKERS', '10')),
             
             # Security
@@ -225,14 +305,10 @@ class EnvironmentConfig:
     
     def get_model_id(self) -> str:
         """Get the actual model ID, resolving friendly names"""
-        model_mapping = {
-            "claude-4": "us.anthropic.claude-sonnet-4-20250514-v1:0",
-            "claude-3.5-sonnet": "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
-            "nova-micro": "us.amazon.nova-micro-v1:0",
-            "nova-lite": "us.amazon.nova-lite-v1:0"
-        }
-        
-        return model_mapping.get(self.bedrock_model_id, self.bedrock_model_id)
+        return ConfigManager.resolve_model(self.bedrock_model_id).model_id if (
+            self.bedrock_model_id in ConfigManager.AVAILABLE_MODELS
+            or self.bedrock_model_id in ConfigManager.DEPRECATED_ALIASES
+        ) else self.bedrock_model_id
     
     def get_aws_env(self) -> Dict[str, str]:
         """Get AWS environment variables for MCP servers"""
@@ -279,6 +355,7 @@ class EnvironmentConfig:
             "debug_mode": self.debug_mode,
             "log_level": self.log_level,
             "mcp_timeout": self.mcp_timeout,
+            "mcp_startup_timeout": self.mcp_startup_timeout,
             "mcp_max_workers": self.mcp_max_workers,
             "cross_account_roles": self.cross_account_roles,
             "github_token": "***" if self.github_token else None,

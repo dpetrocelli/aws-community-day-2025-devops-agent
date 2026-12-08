@@ -13,6 +13,9 @@ from strands import tool
 import time
 from functools import wraps
 
+# Values GetComplianceDetailsByConfigRule accepts as a ComplianceTypes filter
+_FILTERABLE_COMPLIANCE_TYPES = ('COMPLIANT', 'NON_COMPLIANT', 'NOT_APPLICABLE')
+
 def rate_limit(calls_per_second=1):
     """Rate limiting decorator for AWS API calls"""
     def decorator(func):
@@ -51,24 +54,60 @@ def analyze_config_compliance(
     try:
         config = boto3.client('config')
         
-        # Get compliance details
-        if config_rule_names:
-            compliance_results = []
-            for rule_name in config_rule_names:
-                try:
-                    response = config.get_compliance_details_by_config_rule(
-                        ConfigRuleName=rule_name,
-                        ComplianceTypes=compliance_types or ['COMPLIANT', 'NON_COMPLIANT']
-                    )
-                    compliance_results.extend(response.get('EvaluationResults', []))
-                except Exception as e:
-                    print(f"Warning: Could not get compliance for rule {rule_name}: {e}")
-        else:
-            # Get all compliance details
-            response = config.get_compliance_details_by_config_rule(
-                ComplianceTypes=compliance_types or ['COMPLIANT', 'NON_COMPLIANT']
-            )
-            compliance_results = response.get('EvaluationResults', [])
+        # GetComplianceDetailsByConfigRule needs a rule name, so with no explicit
+        # list we first discover every Config rule in the account/region.
+        if not config_rule_names:
+            config_rule_names = []
+            for page in config.get_paginator('describe_config_rules').paginate():
+                config_rule_names.extend(rule['ConfigRuleName'] for rule in page.get('ConfigRules', []))
+
+        if not config_rule_names:
+            return {
+                "status": "success",
+                "data_source": "AWS Config (Real-time)",
+                "total_evaluations": 0,
+                "rules_checked": [],
+                "analysis": _analyze_compliance_results([]),
+                "compliance_results": [],
+                "message": "No AWS Config rules found in this account/region. Enable AWS Config and add rules to get compliance data.",
+                "last_updated": datetime.now().isoformat()
+            }
+
+        # INSUFFICIENT_DATA can be returned by Config but is not accepted as a filter
+        filter_types = [
+            compliance_type for compliance_type in (compliance_types or ['COMPLIANT', 'NON_COMPLIANT'])
+            if compliance_type in _FILTERABLE_COMPLIANCE_TYPES
+        ] or ['COMPLIANT', 'NON_COMPLIANT']
+
+        compliance_results = []
+        rule_errors = {}
+        for rule_name in config_rule_names:
+            try:
+                paginator = config.get_paginator('get_compliance_details_by_config_rule')
+                for page in paginator.paginate(ConfigRuleName=rule_name, ComplianceTypes=filter_types):
+                    compliance_results.extend(page.get('EvaluationResults', []))
+            except Exception as e:
+                # Keep the first line only: emulators answer unsupported calls with an HTML error page
+                rule_errors[rule_name] = (str(e).strip().splitlines() or [type(e).__name__])[0][:200]
+
+        if rule_errors and len(rule_errors) == len(config_rule_names):
+            # The rules were found, only their evaluations are unreadable: report what is
+            # known instead of failing, so the caller can still list the rules.
+            return {
+                "status": "partial",
+                "data_source": "AWS Config (Real-time)",
+                "total_evaluations": 0,
+                "rules_checked": config_rule_names,
+                "rule_errors": rule_errors,
+                "analysis": _analyze_compliance_results([]),
+                "compliance_results": [],
+                "message": (
+                    f"Found {len(config_rule_names)} Config rule(s) but could not read their evaluation "
+                    "results, so the compliance status is unknown. Check IAM permissions for "
+                    "config:GetComplianceDetailsByConfigRule; local AWS emulators do not evaluate Config rules."
+                ),
+                "last_updated": datetime.now().isoformat()
+            }
         
         # Filter by resource types if specified
         if resource_types:
@@ -84,6 +123,8 @@ def analyze_config_compliance(
             "status": "success",
             "data_source": "AWS Config (Real-time)",
             "total_evaluations": len(compliance_results),
+            "rules_checked": config_rule_names,
+            "rule_errors": rule_errors,
             "analysis": analysis,
             "compliance_results": compliance_results[:10],  # Include first 10 results for reference
             "last_updated": datetime.now().isoformat()
@@ -119,7 +160,7 @@ def get_compliance_details(
         # Get compliance details for the rule
         response = config.get_compliance_details_by_config_rule(
             ConfigRuleName=config_rule_name,
-            ComplianceTypes=['COMPLIANT', 'NON_COMPLIANT', 'NOT_APPLICABLE', 'INSUFFICIENT_DATA']
+            ComplianceTypes=list(_FILTERABLE_COMPLIANCE_TYPES)
         )
         
         evaluation_results = response.get('EvaluationResults', [])
@@ -174,7 +215,7 @@ def check_resource_compliance(
         
         # Get compliance details for all rules
         response = config.get_compliance_details_by_config_rule(
-            ComplianceTypes=['COMPLIANT', 'NON_COMPLIANT', 'NOT_APPLICABLE', 'INSUFFICIENT_DATA']
+            ComplianceTypes=list(_FILTERABLE_COMPLIANCE_TYPES)
         )
         
         evaluation_results = response.get('EvaluationResults', [])

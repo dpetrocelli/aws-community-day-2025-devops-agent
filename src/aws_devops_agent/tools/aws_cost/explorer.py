@@ -17,6 +17,13 @@ except ImportError:
     mcp_client = None
 
 
+_NO_MCP_TOOL = (
+    "The Cost Explorer MCP server is unavailable or does not expose a matching tool "
+    "(awslabs.cost-explorer-mcp-server was superseded by awslabs.billing-cost-management-mcp-server). "
+    "Check MCP_COST_EXPLORER_SERVER / MCP_STARTUP_TIMEOUT and AWS credentials."
+)
+
+
 @tool
 def get_actual_aws_costs(
     time_period_days: int = 30,
@@ -42,50 +49,62 @@ def get_actual_aws_costs(
         start_date = end_date - timedelta(days=time_period_days)
         
         if mcp_client:
-            # Use real MCP client for Cost Explorer data
-            cost_client = mcp_client.get_cost_explorer_client()
-            if cost_client:
-                with cost_client:
-                    # Use Cost Explorer MCP pattern to get cost data
-                    tools = cost_client.list_tools_sync()
-                    
-                    # Find cost and usage tool
-                    for tool in tools:
-                        if hasattr(tool, 'name') and 'cost_and_usage' in tool.name.lower():
-                            result = cost_client.call_tool_sync(
-                                tool_use_id="cost-query",
-                                name=tool.name,
-                                arguments={
-                                    "time_period": {
-                                        "start": start_date.strftime("%Y-%m-%d"),
-                                        "end": end_date.strftime("%Y-%m-%d")
-                                    },
-                                    "granularity": granularity,
-                                    "metrics": ["BlendedCost", "UnblendedCost", "UsageQuantity"],
-                                    "group_by": group_by or [],
-                                    "account_id": account_id
-                                }
-                            )
-                            break
-            
-            if result and result.get("status") == "success":
+            cost_filter = None
+            if account_id:
+                cost_filter = {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": [account_id]}}
+
+            # Cost Explorer through the MCP server (boto3 fallback inside the client)
+            response = mcp_client.get_cost_and_usage(
+                start_date.strftime("%Y-%m-%d"),
+                end_date.strftime("%Y-%m-%d"),
+                granularity,
+                group_by or [],
+                ["BlendedCost", "UnblendedCost", "UsageQuantity"],
+                filter=cost_filter
+            )
+
+            if response.get("status") != "success":
                 return {
-                    "status": "success",
-                    "time_period": {
-                        "start": start_date.strftime("%Y-%m-%d"),
-                        "end": end_date.strftime("%Y-%m-%d"),
-                        "days": time_period_days
-                    },
-                    "granularity": granularity,
-                    "group_by": group_by or [],
-                    "cost_data": result.get("results", []),
-                    "total_cost": result.get("total_cost", 0),
-                    "currency": "USD",
-                    "source": "AWS Cost Explorer API (Real-time)",
-                    "retrieved_at": datetime.now().isoformat()
+                    "status": "error",
+                    "error": response.get("error", "Cost query failed"),
+                    "suggestion": response.get("suggestion", "Check AWS credentials and Cost Explorer access")
                 }
-            else:
-                return {"status": "error", "error": result.get("error", "Cost query failed") if result else "No result from cost client"}
+
+            cost_data = []
+            total_cost = 0.0
+            for period in response.get("data", {}).get("ResultsByTime", []):
+                period_start = period.get("TimePeriod", {}).get("Start")
+                groups = period.get("Groups", [])
+                if groups:
+                    for group in groups:
+                        amount = float(group.get("Metrics", {}).get("BlendedCost", {}).get("Amount", 0) or 0)
+                        total_cost += amount
+                        cost_data.append({
+                            "date": period_start,
+                            "group": dict(zip(group_by or [], group.get("Keys", []))),
+                            "amount": amount,
+                            "usage_quantity": float(group.get("Metrics", {}).get("UsageQuantity", {}).get("Amount", 0) or 0)
+                        })
+                else:
+                    amount = float(period.get("Total", {}).get("BlendedCost", {}).get("Amount", 0) or 0)
+                    total_cost += amount
+                    cost_data.append({"date": period_start, "group": {}, "amount": amount})
+
+            return {
+                "status": "success",
+                "time_period": {
+                    "start": start_date.strftime("%Y-%m-%d"),
+                    "end": end_date.strftime("%Y-%m-%d"),
+                    "days": time_period_days
+                },
+                "granularity": granularity,
+                "group_by": group_by or [],
+                "cost_data": cost_data,
+                "total_cost": round(total_cost, 2),
+                "currency": "USD",
+                "source": response.get("source", "AWS Cost Explorer"),
+                "retrieved_at": datetime.now().isoformat()
+            }
         else:
             # Fallback mock data for testing
             return _get_mock_cost_data(time_period_days, granularity, group_by)
@@ -236,6 +255,7 @@ def get_rightsizing_recommendations() -> Dict[str, Any]:
         Dict containing rightsizing recommendations
     """
     try:
+        result = None  # stays None when the MCP server or the tool is unavailable
         if mcp_client:
             # Use real MCP client for rightsizing recommendations
             cost_client = mcp_client.get_cost_explorer_client()
@@ -291,7 +311,7 @@ def get_rightsizing_recommendations() -> Dict[str, Any]:
                     "source": "AWS Cost Explorer Rightsizing Recommendations"
                 }
             else:
-                return {"status": "error", "error": result.get("error", "Rightsizing query failed") if result else "No result from cost client"}
+                return {"status": "error", "error": result.get("error", "Rightsizing query failed") if result else _NO_MCP_TOOL}
         else:
             # Fallback mock data
             return _get_mock_rightsizing_recommendations()
@@ -309,6 +329,7 @@ def get_reserved_instance_recommendations() -> Dict[str, Any]:
         Dict containing RI purchase recommendations
     """
     try:
+        result = None  # stays None when the MCP server or the tool is unavailable
         if mcp_client:
             # Use real MCP client for RI recommendations
             cost_client = mcp_client.get_cost_explorer_client()
@@ -366,7 +387,7 @@ def get_reserved_instance_recommendations() -> Dict[str, Any]:
                     "source": "AWS Cost Explorer RI Recommendations"
                 }
             else:
-                return {"status": "error", "error": result.get("error", "RI recommendations query failed") if result else "No result from cost client"}
+                return {"status": "error", "error": result.get("error", "RI recommendations query failed") if result else _NO_MCP_TOOL}
         else:
             # Fallback mock data
             return _get_mock_ri_recommendations()
@@ -395,6 +416,7 @@ def analyze_cost_anomalies(
         end_date = datetime.now().date()
         start_date = end_date - timedelta(days=time_period_days)
         
+        result = None  # stays None when the MCP server or the tool is unavailable
         if mcp_client:
             # Use real MCP client for anomaly detection
             cost_client = mcp_client.get_cost_explorer_client()
@@ -454,7 +476,7 @@ def analyze_cost_anomalies(
                     "source": "AWS Cost Anomaly Detection"
                 }
             else:
-                return {"status": "error", "error": result.get("error", "Anomaly query failed") if result else "No result from cost client"}
+                return {"status": "error", "error": result.get("error", "Anomaly query failed") if result else _NO_MCP_TOOL}
         else:
             # Fallback mock data
             return _get_mock_anomaly_data(time_period_days)

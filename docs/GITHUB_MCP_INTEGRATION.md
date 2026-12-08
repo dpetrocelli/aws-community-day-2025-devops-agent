@@ -30,9 +30,15 @@ You need a GitHub Personal Access Token with the following scopes:
 3. Select the required scopes
 4. Copy the generated token
 
-### 2. Go Installation
+### 2. GitHub MCP Server: Go or Docker
 
-The GitHub MCP server is built from source and requires Go:
+The agent starts the GitHub MCP server in one of three ways, in this order:
+
+1. the command in `GITHUB_MCP_COMMAND`, if set
+2. the binary built from source by `make mcp-install` (`./github-mcp-server/github-mcp-server`), which requires Go
+3. the official Docker image `ghcr.io/github/github-mcp-server`, if Docker is installed
+
+So with Docker installed there is nothing to build. To build from source, install Go:
 
 ```bash
 # Install Go (if not already installed)
@@ -144,6 +150,31 @@ The agent provides these GitHub tools:
 - `get_repository_info` - Get detailed repository information
 - `list_repository_branches` - List all branches in a repository
 - `create_branch_simple` - Create a new branch
+- `create_optimization_pull_request` - Create a branch, commit the recommendations as a Markdown file and open the pull request
+- `update_iac_via_github` - Commit a new IaC file to a new branch (never to `main`)
+- `list_infrastructure_repositories` - Search repositories
+- `monitor_infrastructure_prs` - List the pull requests of a repository
+
+### Pull Requests: Confirmation and Dry Run
+
+A request to create a pull request is a write action, so it needs confirmation: type
+`yes` when the interactive agent asks, or add `AGENT_CONFIRM=yes` to `make query`.
+
+Without `GITHUB_PERSONAL_ACCESS_TOKEN`, or with `GITHUB_DRY_RUN=true`, nothing is sent
+to GitHub: the tool answers with `"status": "dry_run"` and the branch, file and pull
+request it would have created. Use it to rehearse:
+
+```bash
+make example TYPE=pr                      # dry run against examples/terraform-demo
+make example TYPE=pr PR_REPO=my-org/infra # same, naming your repository
+```
+
+For a real pull request, set the token, leave `GITHUB_DRY_RUN` unset and try it first
+on a repository you can throw away:
+
+```bash
+make query AGENT_CONFIRM=yes QUERY="Create a pull request in my-user/scratch-repo with security improvements for the Terraform project in examples/terraform-demo"
+```
 
 ### 4. MCP Server Management
 

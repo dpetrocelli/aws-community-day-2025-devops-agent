@@ -1,233 +1,239 @@
 # ⚡ QUICK SETUP - Modern AWS DevOps Agent Ready in 3 Minutes
 
-## 1️⃣ Install Dependencies
+## 🧰 Local Mode: no AWS account, $0
+
+Run the whole agent on your machine: an AWS emulator in Docker stands in for the account
+and a local Ollama model stands in for Bedrock. The `local-*` targets export fake
+credentials and point every AWS call at `http://localhost:4566`, so nothing can reach
+(or be billed by) a real AWS account.
+
+**You need:** Docker, Python 3.10+ (tested on 3.12), and [Ollama](https://ollama.com) with a
+tool-calling model.
+
 ```bash
-# Install UV (if not installed)
-curl -LsSf https://astral.sh/uv/install.sh | sh
+# 1. Python environment (uv shown; plain venv + pip works too)
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt ollama
 
-# Install Python dependencies
-pip install -r requirements.txt
+# 2. A local model that supports tool calling (default: qwen3:8b)
+ollama pull qwen3:8b
 
-# For development (optional)
-pip install -r requirements_dev.txt
+# 3. Start the emulator, load the demo account, ask a question
+make local-up
+make local-seed
+make local-demo
 ```
 
-## 2️⃣ Setup MCP Servers (Choose One)
+| Target | What it does |
+|--------|--------------|
+| `make local-up` | Starts the emulator (moto by default) and waits until it is healthy |
+| `make local-seed` | Wipes the emulator and creates the demo account (safe to re-run) |
+| `make local-demo` | One query, then exits. Override it with `LOCAL_QUERY="..."` |
+| `make local-run` | Interactive chat against the emulator |
+| `make local-status` | Shows the emulator container |
+| `make local-down` | Stops and removes the emulator (state is in memory, so it is gone) |
 
-**Option A: Install for Production (Recommended)**
+Options, valid on every `local-*` target:
+
+| Variable | Default | Use |
+|----------|---------|-----|
+| `OLLAMA_MODEL` | `qwen3:8b` | Any tool-calling model you already have, e.g. `OLLAMA_MODEL=qwen3.5:9b-q8_0` |
+| `OLLAMA_HOST` | `http://localhost:11434` | Ollama on another host |
+| `LOCAL_AWS_PORT` | `4566` | Change it if the port is taken. Pass the same value to every target |
+| `EMULATOR` | `moto` | `floci` or `ministack` (only for `local-up`) |
+
+### What the seed creates
+
+A small account that is wasteful and insecure on purpose, so every kind of question has
+something to find:
+
+- 2 EC2 instances: `web-prod-1` (t3.micro, running) and `batch-forgotten` (m5.large, stopped)
+- 2 unattached EBS volumes (100 GB gp2, 50 GB gp3) and 1 unassociated Elastic IP
+- 1 security group with ports 22 and 3389 open to `0.0.0.0/0`
+- 2 S3 buckets, one with a public-read bucket policy
+- CloudWatch CPU datapoints (about 3%) and an alarm for the running instance
+- Security Hub with 2 findings (1 CRITICAL, 1 HIGH), 1 AWS Config rule, an Organization
+- A sample Cost Explorer bill: $782.65 across 6 services
+
+### Queries that work against the seed
+
 ```bash
-# Install MCP servers globally (AWS + GitHub)
-make mcp-install
+make local-demo LOCAL_QUERY="List the unused resources in us-east-1 with their monthly waste"
+make local-demo LOCAL_QUERY="Inventory this account: EC2 instances with state and type, and the S3 buckets"
+make local-demo LOCAL_QUERY="What did this account spend last month, broken down by service?"
+make local-demo LOCAL_QUERY="Show the Security Hub findings with severity and affected resource"
+make local-demo LOCAL_QUERY="Which security groups allow SSH or RDP from 0.0.0.0/0?"
+make local-demo LOCAL_QUERY="Which AWS Config rules exist and what is their compliance status?"
+```
 
-# Check status
+The default `make local-demo` query should report 4 unused resources (2 volumes, 1 Elastic IP,
+1 stopped instance) and $25.65 of monthly waste. Expect 1 to 3 minutes per answer with a
+9B model on a laptop GPU; the agent sends 62 tool definitions on every call.
+
+### Limits of local mode
+
+- **Costs are sample data.** Emulators do not meter usage. The seed preloads one fixed bill
+  into moto, and the agent gets that same bill whatever period or grouping it asks for.
+  With Floci or MiniStack, Cost Explorer reads as $0.
+- **AWS Config rules are listed but not evaluated.** The emulator stores the rule and never
+  computes COMPLIANT or NON_COMPLIANT, so the agent reports the status as unknown.
+- **Trusted Advisor lists its checks without results**, and Inspector has no findings.
+- **No pricing, forecasts, rightsizing or Reserved Instance recommendations.** Those come from
+  the AWS Pricing and Cost Explorer APIs, which no emulator implements. Asked for a price,
+  a local model may answer from memory: do not trust those figures.
+- **MCP servers are off** (`MCP_DISABLED=true`); the tools call the emulator through boto3.
+- **Small models make mistakes.** They can pick the wrong tool or add details that are not in
+  the tool output. Check resource IDs against `make local-seed` output when it matters.
+- **Emulator coverage:** moto seeds all 10 steps. Floci 2.6.0 seeds 8 of 10 (rejects the public
+  bucket policy, no Cost Explorer preload). MiniStack 1.5.47 seeds 7 of 10 (no Security Hub,
+  no Organizations, no Cost Explorer preload).
+
+### Still needs a real AWS account
+
+Real billing data (Cost Explorer, forecasts, anomaly detection), live pricing, Compute
+Optimizer and Reserved Instance recommendations, AWS Config evaluations, Trusted Advisor
+results (Business or Enterprise support plan), Inspector scans, cross-account access through
+assumed roles, Bedrock models, and the AgentCore deployment.
+
+---
+
+## ☁️ With an AWS account (Amazon Bedrock)
+
+**You need:** Python 3.10+ (tested on 3.12), [uv](https://docs.astral.sh/uv/) (it runs the
+AWS MCP servers), AWS credentials, and access to a Claude or Nova model in Amazon Bedrock.
+
+### 1️⃣ Install
+
+```bash
+make setup                  # virtualenv, dependencies, MCP servers
+source .venv/bin/activate
+make mcp-check              # which MCP servers are installed
+```
+
+### 2️⃣ Configure
+
+```bash
+cp src/aws_devops_agent/config/.env.example src/aws_devops_agent/config/.env
+# edit it: AWS_REGION, BEDROCK_MODEL_ID, optional GITHUB_PERSONAL_ACCESS_TOKEN
+aws sts get-caller-identity # credentials work?
+```
+
+Any standard way of giving AWS credentials works (`aws configure`, `AWS_PROFILE`, SSO,
+environment variables). All settings are listed in
+[ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md).
+
+GitHub is optional. Without a token the agent still analyzes repositories you have
+locally and describes the pull requests it would open (dry run). With Docker installed
+there is nothing to build for the GitHub MCP server; details in
+[GITHUB_MCP_INTEGRATION.md](GITHUB_MCP_INTEGRATION.md).
+
+### 3️⃣ Run
+
+```bash
+make run                                   # interactive chat
+make query QUERY="Analyze my AWS costs for the last 30 days"
+make dev                                   # scripted demo scenarios
+```
+
+A prompt that asks for a write action (pull request, push, deploy) is refused until you
+confirm: type `yes` in the chat, or add `AGENT_CONFIRM=yes` to `make query`.
+
+### 4️⃣ Try the examples
+
+```bash
+make example TYPE=cost                # costs of the account
+make example TYPE=terraform           # cost and security analysis of examples/terraform-demo
+make example TYPE=terraform-validate  # terraform init + validate (needs the terraform CLI)
+make example TYPE=cdk                 # CDK report for examples/cdk-demo, written to reports/
+make example TYPE=compliance          # SOC2 technical checks against the account
+make example TYPE=security            # Security Hub, Config, Inspector, Trusted Advisor
+make example TYPE=multi-account       # organization-wide cost report
+make example TYPE=report              # cost report written to reports/
+make example TYPE=pr                  # pull request rehearsal: dry run, nothing sent to GitHub
+make example TYPE=github              # GitHub connectivity (needs a token)
+```
+
+The table in the main README maps each demo of the talk to its command:
+["What the talk showed → how to reproduce it"](../README.md#-what-the-talk-showed--how-to-reproduce-it).
+
+Optional CLIs: `terraform` for validation and planning, `cdk` (`npm install -g aws-cdk`)
+to synthesize CDK apps. Without them the agent analyzes existing plans and templates.
+
+## 🚀 Command reference
+
+```bash
+# Agent
+make run                 # interactive mode
+make query QUERY="..."   # one query (AGENT_CONFIRM=yes for write actions)
+make dev                 # demo scenarios
+make help                # every target
+
+# Setup
+make setup               # virtualenv + dependencies + MCP servers
+make status              # what is installed
+make clean               # remove the virtualenv and caches
+
+# MCP servers
+make mcp-install         # AWS MCP servers (+ GitHub server from source if Go is installed)
 make mcp-check
+make mcp-test
+
+# Tests
+make test                # offline suite: no AWS account, no network
+make test-all            # also the live tests, with your AWS and GitHub configuration
+make format              # black + isort
+
+# Local mode (no AWS account): see the section at the top
+make local-up && make local-seed
+make local-demo          # one query with a local Ollama model
+make local-run           # interactive
+make local-down
 ```
 
-**GitHub MCP Configuration (Optional):**
+Without `make`:
+
 ```bash
-# Add GitHub token for repository management
-echo "GITHUB_PERSONAL_ACCESS_TOKEN=ghp_your_token_here" >> src/aws_devops_agent/config/.env
-
-# Test GitHub connectivity
-make github-test-connectivity REPO=octocat/Hello-World
-```
-
-**Option B: Run Directly for Development**
-```bash
-# Run MCP servers directly (no installation, always latest)
-make mcp-run
-
-# Stop when done
-make mcp-stop
-```
-
-## 3️⃣ Configure Environment
-
-**For AgentCore Deployment (Production):**
-```bash
-# Create production environment
-make agentcore-env-prod
-
-# Validate configuration
-make agentcore-validate
-```
-
-**For Development:**
-```bash
-# Create development environment
-make agentcore-env-dev
-
-# Or copy environment template
-cp .env.example .env
-
-# Configure AWS credentials (choose one method):
-
-# Method 1: AWS CLI
-aws configure
-
-# Method 2: Environment variables
-export AWS_ACCESS_KEY_ID=your_key
-export AWS_SECRET_ACCESS_KEY=your_secret  
-export AWS_DEFAULT_REGION=us-east-1
-
-# Method 3: Edit .env file
-# Edit .env file with your credentials
-```
-
-## 3.5️⃣ CDK Setup (Optional - for CDK Analysis)
-```bash
-# Install AWS CDK CLI (if not already installed)
-npm install -g aws-cdk
-
-# Verify CDK installation
-cdk --version
-
-# Bootstrap CDK (if using CDK for the first time in your AWS account)
-cdk bootstrap
-```
-
-## 4️⃣ Test MCP Integration
-```bash
-python tests/test_mcp_integration.py
-```
-
-## 5️⃣ Run the Agent
-
-### 🚀 **EASY WAY (Recommended)**
-```bash
-# Complete setup and run (BEST)
-make setup
-source .venv/bin/activate
-make run
-
-# Or step by step
-make setup            # Create venv, install deps, install MCP servers
-source .venv/bin/activate  # Activate venv
-make run              # Start the agent
-```
-
-### 🔧 **Manual Way**
-```bash
-# Development mode (requires virtual environment)
 source .venv/bin/activate
 PYTHONPATH=src python main.py --mode interactive
-
-# Demo mode
-source .venv/bin/activate
-PYTHONPATH=src python main.py --mode demo
-
-# Single query
-source .venv/bin/activate
-PYTHONPATH=src python main.py --query "your query here"
+PYTHONPATH=src python main.py --query "Find unused resources" --no-account-selection --session-id new
+PYTHONPATH=src python main.py --query "Create a pull request in my-org/infra with the fixes" --yes
 ```
 
-## ✅ Done! 
-Your modern AWS DevOps Agent is ready with:
-- ✅ **Modern Python structure** (src/ layout, pyproject.toml)
-- ✅ **Real AWS MCP integration** (Cost Explorer, CloudWatch, Pricing)
-- ✅ **Organized tools** (cost, IaC, compliance, GitHub, CDK)
-- ✅ **CDK Analysis** (project analysis, synthesis, optimization)
-- ✅ **Production deployment** (Bedrock Agent Core)
-- ✅ **Development tools** (pytest, black, mypy)
+## 🚀 AgentCore (production)
 
-## 📖 Next Steps
-- **Learn how to use it**: See [docs/APP_USAGE.md](docs/APP_USAGE.md) for comprehensive examples
-- **Explore capabilities**: Run `make dev` to see demo scenarios
-- **Start optimizing**: Run `make run` and ask about your AWS costs
+The agent runs on Amazon Bedrock AgentCore Runtime as a container
+(`deployment/bedrock/`). The same image can be tested on your machine first.
 
-## 🚀 Available Commands
-
-### **Makefile Commands (Simplified)**
 ```bash
-# Main Commands (PRIORITIZED)
-make run               # Start interactive mode - MAIN COMMAND
-make dev               # Start demo mode
-make query QUERY="your query"  # Single query
-
-# Setup & Installation
-make setup             # Complete setup: create venv, install deps, install MCP servers
-make install           # Alias for setup (same as make setup)
-make clean             # Clean up temporary files and virtual environment
-make status            # Show project status
-
-# MCP Server Management
-make mcp-check         # Check if MCP servers are installed (AWS + GitHub)
-make mcp-install       # Install AWS MCP servers + GitHub MCP server
-make mcp-test          # Test MCP server connections
-
-# Development & Testing
-make test              # Run core tests (unit + document generation)
-make test-integration  # Run integration tests (requires GitHub config)
-make format            # Format code
-
-# Examples & Demos
-make example TYPE=cost # Run cost analysis example
-make example TYPE=iac  # Run IaC analysis example
-make example TYPE=compliance # Run compliance check example
-make example TYPE=github # Test GitHub connectivity
-
-# AgentCore Deployment (Production)
-make agentcore-configure # Configure AgentCore for deployment
-make agentcore-deploy    # Deploy to Bedrock AgentCore (PRODUCTION)
-make agentcore-test      # Test deployed AgentCore agent
-```
-
-### **Manual Commands (Advanced)**
-```bash
-# Interactive mode (requires virtual environment)
-source .venv/bin/activate
-PYTHONPATH=src python main.py --mode interactive
-
-# Demo scenarios
-source .venv/bin/activate
-PYTHONPATH=src python main.py --mode demo
-
-# Single query
-source .venv/bin/activate
-PYTHONPATH=src python main.py --query "Analyze AWS costs for my infrastructure"
-
-# Run without account selection
-source .venv/bin/activate
-PYTHONPATH=src python main.py --mode interactive --no-account-selection
-```
-
-## 🚀 AgentCore Deployment (Production)
-
-### **Quick AgentCore Setup**
-```bash
-# 1. Validate environment
-make agentcore-validate
-
-# 2. Test locally
-make agentcore-test-local
-
-# 3. Build Docker image
+# No AWS account, no cost: build the image and call it locally
 make agentcore-build
+make agentcore-test-local     # runs the image with Ollama + the emulator, calls /ping and /invocations
+make agentcore-run-local      # same, and leaves it running
+make agentcore-test           # call the local runtime again
+make agentcore-logs           # logs of the local runtime
+make agentcore-stop-local
 
-# 4. Deploy to production (with human verification)
-make agentcore-deploy
+# Real AWS account (costs money)
+export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<runtime-execution-role>
+make agentcore-deploy         # asks for confirmation, pushes to ECR, creates or updates the runtime
+make agentcore-status         # until the status is READY
+make agentcore-invoke AGENTCORE_PROMPT="What can you do?"
+make agentcore-destroy        # delete the runtime
 ```
 
-### **AgentCore Monitoring**
-```bash
-# Health checks
-make agentcore-health       # Check health status
-make agentcore-metrics      # Get metrics
+Files: `app.py` (entrypoint), `Dockerfile`, `deploy.sh` (ECR + runtime, AWS CLI only),
+`iam-policy.json` (permissions for the execution role), `.env.example`.
 
-# Monitoring
-make agentcore-status       # Deployment status
-make agentcore-logs         # View logs
-make agentcore-monitor      # Performance monitoring
-```
+Full walkthrough: [AGENTCORE_DEPLOYMENT_GUIDE.md](AGENTCORE_DEPLOYMENT_GUIDE.md).
+Before a real deployment: [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md).
 
-### **AgentCore Configuration Files**
-- `deployment/bedrock/app.py` - Main application
-- `deployment/bedrock/Dockerfile` - Container config
-- `deployment/bedrock/.bedrock_agentcore.yaml` - AgentCore config
-- `deployment/bedrock/iam-policy.json` - IAM permissions
-- `deployment/bedrock/env.example` - Environment template
+## 🔧 IAM permissions
 
-## 🔧 IAM Permissions Needed:
+The agent only reads from AWS. The complete policy for the AgentCore execution role is
+[`deployment/bedrock/iam-policy.json`](../deployment/bedrock/iam-policy.json); remove the
+services you do not use. For a first run from your laptop this is enough for the cost
+demos:
+
 ```json
 {
     "Version": "2012-10-17",
@@ -235,12 +241,14 @@ make agentcore-monitor      # Performance monitoring
         {
             "Effect": "Allow",
             "Action": [
+                "bedrock:InvokeModel",
+                "bedrock:InvokeModelWithResponseStream",
                 "ce:GetCostAndUsage",
-                "ce:GetForecast", 
+                "ce:GetCostForecast",
+                "ec2:DescribeInstances",
+                "ec2:DescribeVolumes",
+                "ec2:DescribeAddresses",
                 "cloudwatch:GetMetricData",
-                "cloudwatch:DescribeAlarms",
-                "logs:StartQuery",
-                "logs:GetQueryResults",
                 "pricing:GetProducts",
                 "pricing:DescribeServices"
             ],
@@ -250,11 +258,11 @@ make agentcore-monitor      # Performance monitoring
 }
 ```
 
-## 🎯 What's New
-- **No version numbers** in filenames (maintainable)
-- **Domain-organized tools** (easy to navigate)
-- **Modern Python packaging** (industry standard)
-- **Multiple entry points** (development & production)
-- **Comprehensive testing** (unit, integration, fixtures)
+Other accounts are reached only by assuming the roles in `CROSS_ACCOUNT_ROLES`
+(or `CROSS_ACCOUNT_ROLE_NAME`); give those roles read-only access.
 
-That's it! 🎉
+## 📖 Next steps
+
+- [USER_MANUAL.md](USER_MANUAL.md) and [APP_USAGE.md](APP_USAGE.md): what to ask and which tools answer
+- [SAFETY_GUIDELINES.md](SAFETY_GUIDELINES.md): how write actions are gated
+- [demos/](demos/): scripts that call the tools directly, without a model

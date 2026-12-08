@@ -4,6 +4,7 @@ Uses the Strands MCPClient pattern for proper connection management
 """
 
 import os
+import shlex
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta
 try:
     from mcp import stdio_client, StdioServerParameters
     from strands.tools.mcp import MCPClient
+    from .mcp_client import build_server_env, get_startup_timeout, DEFAULT_SERVERS
     MCP_AVAILABLE = True
 except ImportError:
     print("⚠️  Strands MCP SDK not available")
@@ -39,15 +41,10 @@ class StrandsMCPClient:
                 mcp_client = MCPClient(lambda: stdio_client(
                     StdioServerParameters(
                         command="uvx",
-                        args=["awslabs.cost-explorer-mcp-server@latest"],
-                        env={
-                            "AWS_REGION": self.aws_region,
-                            "AWS_PROFILE": self.aws_profile,
-                            "AWS_DEFAULT_REGION": self.aws_region,
-                            "FASTMCP_LOG_LEVEL": "ERROR"
-                        }
+                        args=[os.getenv(*DEFAULT_SERVERS["cost_explorer"])],
+                        env=build_server_env(self.aws_region)
                     )
-                ))
+                ), startup_timeout=get_startup_timeout())
                 
                 # Start the client
                 mcp_client.start()
@@ -68,15 +65,10 @@ class StrandsMCPClient:
                 mcp_client = MCPClient(lambda: stdio_client(
                     StdioServerParameters(
                         command="uvx",
-                        args=["awslabs.cloudwatch-mcp-server@latest"],
-                        env={
-                            "AWS_REGION": self.aws_region,
-                            "AWS_PROFILE": self.aws_profile,
-                            "AWS_DEFAULT_REGION": self.aws_region,
-                            "FASTMCP_LOG_LEVEL": "ERROR"
-                        }
+                        args=[os.getenv(*DEFAULT_SERVERS["cloudwatch"])],
+                        env=build_server_env(self.aws_region)
                     )
-                ))
+                ), startup_timeout=get_startup_timeout())
                 
                 # Start the client
                 mcp_client.start()
@@ -90,34 +82,42 @@ class StrandsMCPClient:
         return self.clients.get("cloudwatch")
     
     def get_terraform_client(self) -> Optional[MCPClient]:
-        """Get or create Terraform MCP client"""
+        """
+        Get or create the Terraform MCP client.
+
+        awslabs.terraform-mcp-server was withdrawn from PyPI (superseded by
+        https://github.com/hashicorp/terraform-mcp-server), so there is no default
+        server any more. Set TERRAFORM_MCP_COMMAND to a stdio command to opt in, e.g.
+        TERRAFORM_MCP_COMMAND="docker run -i --rm hashicorp/terraform-mcp-server".
+        The agent's own Terraform tools (tools/aws_terraform) do not need this server.
+        """
         if "terraform" not in self.clients:
+            command = os.getenv("TERRAFORM_MCP_COMMAND", "").strip()
+            if not command:
+                print("⚠️  Terraform MCP server not configured: awslabs.terraform-mcp-server was retired.")
+                print("   Set TERRAFORM_MCP_COMMAND (e.g. 'docker run -i --rm hashicorp/terraform-mcp-server') to enable it.")
+                return None
             try:
-                # Create MCPClient using Strands pattern (like the documentation)
+                executable, *args = shlex.split(command)
                 mcp_client = MCPClient(lambda: stdio_client(
                     StdioServerParameters(
-                        command="uvx",
-                        args=["awslabs.terraform-mcp-server@latest"],
-                        env={
-                            "AWS_REGION": self.aws_region,
-                            "AWS_PROFILE": self.aws_profile,
-                            "AWS_DEFAULT_REGION": self.aws_region,
-                            "FASTMCP_LOG_LEVEL": "ERROR"
-                        }
+                        command=executable,
+                        args=args,
+                        env=build_server_env(self.aws_region)
                     )
-                ))
-                
+                ), startup_timeout=get_startup_timeout())
+
                 # Start the client
                 mcp_client.start()
                 self.clients["terraform"] = mcp_client
                 print("✅ Terraform MCP client started")
-                
+
             except Exception as e:
                 print(f"❌ Failed to create Terraform MCP client: {e}")
                 return None
-        
+
         return self.clients.get("terraform")
-    
+
     def get_github_client(self) -> Optional[MCPClient]:
         """Get or create GitHub MCP client"""
         if "github" not in self.clients:
@@ -186,7 +186,7 @@ class StrandsMCPClient:
             return {"error": "Cost Explorer client not available"}
         
         try:
-            result = client.call_tool_sync(tool_name, arguments or {})
+            result = client.call_tool_sync(tool_use_id=f"call-{tool_name}", name=tool_name, arguments=arguments or {})
             return {"status": "success", "result": result}
         except Exception as e:
             return {"status": "error", "error": str(e)}
@@ -198,7 +198,7 @@ class StrandsMCPClient:
             return {"error": "CloudWatch client not available"}
         
         try:
-            result = client.call_tool_sync(tool_name, arguments or {})
+            result = client.call_tool_sync(tool_use_id=f"call-{tool_name}", name=tool_name, arguments=arguments or {})
             return {"status": "success", "result": result}
         except Exception as e:
             return {"status": "error", "error": str(e)}
@@ -210,7 +210,7 @@ class StrandsMCPClient:
             return {"error": "Terraform client not available"}
         
         try:
-            result = client.call_tool_sync(tool_name, arguments or {})
+            result = client.call_tool_sync(tool_use_id=f"call-{tool_name}", name=tool_name, arguments=arguments or {})
             return {"status": "success", "result": result}
         except Exception as e:
             return {"status": "error", "error": str(e)}
@@ -220,11 +220,10 @@ class StrandsMCPClient:
         end_date = datetime.now().strftime("%Y-%m-%d")
         start_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
         
-        return self.call_cost_tool("get_cost_and_usage", {
-            "time_period": {
-                "start": start_date,
-                "end": end_date
-            },
+        return self.call_cost_tool("cost-explorer", {
+            "operation": "getCostAndUsage",
+            "start_date": start_date,
+            "end_date": end_date,
             "granularity": "DAILY",
             "metrics": ["BlendedCost"]
         })
@@ -265,7 +264,7 @@ class StrandsMCPClient:
         for name, client in self.clients.items():
             try:
                 if hasattr(client, 'stop'):
-                    client.stop()
+                    client.stop(None, None, None)
                 print(f"✅ {name} MCP client stopped")
             except Exception as e:
                 print(f"⚠️  Error stopping {name} client: {e}")

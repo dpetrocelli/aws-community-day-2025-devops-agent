@@ -32,74 +32,247 @@ def scan_live_aws_resources(
     account_ids: List[str] = None
 ) -> Dict[str, Any]:
     """
-    Scan actual running AWS resources using CloudWatch MCP Server for metrics
+    Inventory the AWS resources that actually exist: EC2 instances (state, type, name),
+    EBS volumes, Elastic IPs, security groups, S3 buckets, RDS instances, Lambda functions
+    and load balancers. Use this to list or count resources.
     
     Args:
         regions: List of regions to scan (if None, scans current region)
-        resource_types: Types to scan (EC2, RDS, Lambda, S3, etc.)
-        account_ids: Account IDs to scan (if None, scans current account)
+        resource_types: Types to scan: EC2, EBS, EIP, SecurityGroups, S3, RDS, Lambda, ELB (if None, all)
+        account_ids: Ignored; the scan covers the account of the current credentials
     
     Returns:
-        Dict containing real AWS resource inventory via MCP
+        Dict containing the resource inventory per region, read live through the AWS APIs
     """
     try:
         if regions is None:
             regions = [os.getenv("AWS_DEFAULT_REGION", "us-east-1")]
         
-        if resource_types is None:
-            resource_types = ['EC2', 'RDS', 'Lambda', 'S3', 'ELB']
+        requested = _normalize_inventory_types(resource_types)
         
         resource_inventory = {
             "scan_timestamp": datetime.now().isoformat(),
             "regions_scanned": regions,
-            "resource_types_scanned": resource_types,
+            "resource_types_scanned": requested,
             "total_resources": 0,
             "regional_breakdown": {},
+            "global_resources": {},
+            "scan_errors": {},
             "cost_insights": {},
             "optimization_opportunities": []
         }
         
-        # Use CloudWatch MCP to get resource metrics and insights
-        import asyncio
-        
         total_resources = 0
         for region in regions:
-            # Get CloudWatch metrics for resources in this region
-            metrics_params = {
-                "region": region,
-                "namespace": "AWS/EC2",  # Start with EC2, can expand
-                "start_time": (datetime.now() - timedelta(hours=24)).isoformat(),
-                "end_time": datetime.now().isoformat()
-            }
-            
-            # Use official MCP client to get CloudWatch metrics
-            metrics_response = asyncio.run(mcp_client.get_metric_data(
-                namespace="AWS/EC2",
-                metric_name="CPUUtilization",
-                start_time=(datetime.now() - timedelta(hours=24)).isoformat(),
-                end_time=datetime.now().isoformat()
-            ))
-            
-            if metrics_response.get('status') == 'success':
-                region_data = _process_cloudwatch_metrics(metrics_response.get('data', {}), resource_types)
-                resource_inventory["regional_breakdown"][region] = region_data
-                total_resources += region_data.get('resource_count', 0)
+            region_data = {"resource_count": 0, "counts": {}, "resources": {}}
+            for resource_type in requested:
+                if resource_type == "S3":
+                    continue  # buckets are global, listed once below
+                try:
+                    items = _INVENTORY_COLLECTORS[resource_type](region)
+                except Exception as e:
+                    resource_inventory["scan_errors"][f"{region}/{resource_type}"] = _short_error(e)
+                    continue
+                region_data["counts"][resource_type] = len(items)
+                region_data["resources"][resource_type] = items[:_INVENTORY_ITEM_LIMIT]
+                region_data["resource_count"] += len(items)
+            region_data["last_updated"] = datetime.now().isoformat()
+            resource_inventory["regional_breakdown"][region] = region_data
+            total_resources += region_data["resource_count"]
+        
+        if "S3" in requested:
+            try:
+                buckets = _inventory_s3_buckets()
+                resource_inventory["global_resources"]["S3"] = {
+                    "count": len(buckets), "buckets": buckets[:_INVENTORY_ITEM_LIMIT]
+                }
+                total_resources += len(buckets)
+            except Exception as e:
+                resource_inventory["scan_errors"]["global/S3"] = _short_error(e)
         
         resource_inventory["total_resources"] = total_resources
         resource_inventory["optimization_opportunities"] = _identify_resource_optimizations_mcp(resource_inventory)
         
         return {
             "status": "success",
-            "data_source": "AWS CloudWatch via Official MCP Client (Real Resource Metrics)",
+            "data_source": "AWS APIs via boto3 (Live Resource Inventory)",
             "inventory": resource_inventory
         }
         
     except Exception as e:
         return {
             "status": "error",
-            "error": f"Live resource scan via Official MCP Client failed: {str(e)}",
-            "suggestion": "Ensure AWS credentials are configured and MCP Python SDK is installed"
+            "error": f"Live resource scan failed: {str(e)}",
+            "suggestion": "Ensure AWS credentials and region are configured"
         }
+
+
+_INVENTORY_ITEM_LIMIT = 50
+
+
+def _short_error(error: Exception) -> str:
+    """First line of an error; emulators answer unsupported calls with a whole HTML page."""
+    return (str(error).strip().splitlines() or [type(error).__name__])[0][:200]
+
+
+def _name_tag(resource: Dict[str, Any]) -> Optional[str]:
+    return next((tag.get("Value") for tag in resource.get("Tags", []) if tag.get("Key") == "Name"), None)
+
+
+def _inventory_ec2_instances(region: str) -> List[Dict[str, Any]]:
+    ec2 = boto3.client('ec2', region_name=region)
+    instances = []
+    for page in ec2.get_paginator('describe_instances').paginate():
+        for reservation in page.get('Reservations', []):
+            for instance in reservation.get('Instances', []):
+                state = instance.get('State', {}).get('Name')
+                if state == 'terminated':
+                    continue
+                instances.append({
+                    "instance_id": instance.get('InstanceId'),
+                    "name": _name_tag(instance),
+                    "instance_type": instance.get('InstanceType'),
+                    "state": state,
+                    "availability_zone": instance.get('Placement', {}).get('AvailabilityZone'),
+                })
+    return instances
+
+
+def _inventory_ebs_volumes(region: str) -> List[Dict[str, Any]]:
+    ec2 = boto3.client('ec2', region_name=region)
+    volumes = []
+    for page in ec2.get_paginator('describe_volumes').paginate():
+        for volume in page.get('Volumes', []):
+            attachments = volume.get('Attachments', [])
+            volumes.append({
+                "volume_id": volume.get('VolumeId'),
+                "name": _name_tag(volume),
+                "size_gb": volume.get('Size'),
+                "volume_type": volume.get('VolumeType'),
+                "state": volume.get('State'),
+                "attached_to": attachments[0].get('InstanceId') if attachments else None,
+            })
+    return volumes
+
+
+def _inventory_elastic_ips(region: str) -> List[Dict[str, Any]]:
+    ec2 = boto3.client('ec2', region_name=region)
+    return [
+        {
+            "allocation_id": address.get('AllocationId'),
+            "public_ip": address.get('PublicIp'),
+            "associated_with": address.get('InstanceId') or address.get('NetworkInterfaceId') or None,
+        }
+        for address in ec2.describe_addresses().get('Addresses', [])
+    ]
+
+
+def _inventory_security_groups(region: str) -> List[Dict[str, Any]]:
+    ec2 = boto3.client('ec2', region_name=region)
+    groups = []
+    for page in ec2.get_paginator('describe_security_groups').paginate():
+        for group in page.get('SecurityGroups', []):
+            open_ports = sorted({
+                f"{permission.get('FromPort', 'all')}-{permission.get('ToPort', 'all')}"
+                if permission.get('FromPort') != permission.get('ToPort')
+                else str(permission.get('FromPort', 'all'))
+                for permission in group.get('IpPermissions', [])
+                if any(ip_range.get('CidrIp') == '0.0.0.0/0' for ip_range in permission.get('IpRanges', []))
+                or any(ip_range.get('CidrIpv6') == '::/0' for ip_range in permission.get('Ipv6Ranges', []))
+            })
+            groups.append({
+                "group_id": group.get('GroupId'),
+                "group_name": group.get('GroupName'),
+                "vpc_id": group.get('VpcId'),
+                "inbound_ports_open_to_internet": open_ports,
+            })
+    return groups
+
+
+def _inventory_rds_instances(region: str) -> List[Dict[str, Any]]:
+    rds = boto3.client('rds', region_name=region)
+    return [
+        {
+            "db_instance_id": db.get('DBInstanceIdentifier'),
+            "engine": db.get('Engine'),
+            "instance_class": db.get('DBInstanceClass'),
+            "status": db.get('DBInstanceStatus'),
+            "multi_az": db.get('MultiAZ'),
+        }
+        for page in rds.get_paginator('describe_db_instances').paginate()
+        for db in page.get('DBInstances', [])
+    ]
+
+
+def _inventory_lambda_functions(region: str) -> List[Dict[str, Any]]:
+    lambda_client = boto3.client('lambda', region_name=region)
+    return [
+        {
+            "function_name": function.get('FunctionName'),
+            "runtime": function.get('Runtime'),
+            "memory_mb": function.get('MemorySize'),
+        }
+        for page in lambda_client.get_paginator('list_functions').paginate()
+        for function in page.get('Functions', [])
+    ]
+
+
+def _inventory_load_balancers(region: str) -> List[Dict[str, Any]]:
+    elbv2 = boto3.client('elbv2', region_name=region)
+    return [
+        {
+            "name": balancer.get('LoadBalancerName'),
+            "type": balancer.get('Type'),
+            "scheme": balancer.get('Scheme'),
+            "state": balancer.get('State', {}).get('Code'),
+        }
+        for page in elbv2.get_paginator('describe_load_balancers').paginate()
+        for balancer in page.get('LoadBalancers', [])
+    ]
+
+
+def _inventory_s3_buckets() -> List[Dict[str, Any]]:
+    s3 = boto3.client('s3')
+    return [
+        {"bucket_name": bucket.get('Name'), "created": bucket['CreationDate'].isoformat() if bucket.get('CreationDate') else None}
+        for bucket in s3.list_buckets().get('Buckets', [])
+    ]
+
+
+_INVENTORY_COLLECTORS = {
+    "EC2": _inventory_ec2_instances,
+    "EBS": _inventory_ebs_volumes,
+    "EIP": _inventory_elastic_ips,
+    "SecurityGroups": _inventory_security_groups,
+    "RDS": _inventory_rds_instances,
+    "Lambda": _inventory_lambda_functions,
+    "ELB": _inventory_load_balancers,
+}
+_INVENTORY_TYPES = ["EC2", "EBS", "EIP", "SecurityGroups", "S3", "RDS", "Lambda", "ELB"]
+_INVENTORY_ALIASES = {
+    "ec2": "EC2", "ec2instances": "EC2", "instances": "EC2", "instance": "EC2",
+    "ebs": "EBS", "ebsvolumes": "EBS", "volumes": "EBS", "volume": "EBS",
+    "eip": "EIP", "eips": "EIP", "elasticip": "EIP", "elasticips": "EIP",
+    "securitygroups": "SecurityGroups", "securitygroup": "SecurityGroups", "sg": "SecurityGroups", "sgs": "SecurityGroups",
+    "s3": "S3", "s3buckets": "S3", "buckets": "S3", "bucket": "S3",
+    "rds": "RDS", "rdsinstances": "RDS", "databases": "RDS",
+    "lambda": "Lambda", "lambdafunctions": "Lambda", "functions": "Lambda",
+    "elb": "ELB", "alb": "ELB", "nlb": "ELB", "elbv2": "ELB", "loadbalancers": "ELB", "loadbalancer": "ELB",
+}
+
+
+def _normalize_inventory_types(resource_types) -> List[str]:
+    """Supported inventory types for whatever names the model passed; everything when none match."""
+    if not resource_types:
+        return list(_INVENTORY_TYPES)
+    if isinstance(resource_types, str):
+        resource_types = resource_types.replace(";", ",").split(",")
+    normalized = []
+    for value in resource_types:
+        mapped = _INVENTORY_ALIASES.get("".join(ch for ch in str(value).lower() if ch.isalnum()))
+        if mapped and mapped not in normalized:
+            normalized.append(mapped)
+    return normalized or list(_INVENTORY_TYPES)
 
 
 @tool
@@ -342,6 +515,44 @@ def _scan_region_resources(region: str, resource_types: List[str]) -> Dict[str, 
     return region_resources
 
 
+UNUSED_RESOURCE_TYPES = ['EBS', 'EIP', 'RDS_Snapshots', 'EC2_Stopped']
+_UNUSED_RESOURCE_ALIASES = {
+    "ebs": "EBS", "ebsvolume": "EBS", "ebsvolumes": "EBS", "volume": "EBS", "volumes": "EBS",
+    "eip": "EIP", "eips": "EIP", "elasticip": "EIP", "elasticips": "EIP", "address": "EIP", "addresses": "EIP",
+    "rdssnapshot": "RDS_Snapshots", "rdssnapshots": "RDS_Snapshots", "rds": "RDS_Snapshots",
+    "snapshot": "RDS_Snapshots", "snapshots": "RDS_Snapshots",
+    "ec2stopped": "EC2_Stopped", "stoppedec2": "EC2_Stopped", "ec2": "EC2_Stopped",
+    "ec2instance": "EC2_Stopped", "ec2instances": "EC2_Stopped", "instance": "EC2_Stopped",
+    "instances": "EC2_Stopped", "stoppedinstance": "EC2_Stopped", "stoppedinstances": "EC2_Stopped",
+    "stoppedec2instances": "EC2_Stopped",
+}
+
+
+def _normalize_unused_resource_types(resource_types) -> tuple:
+    """Map what a model passes ("EC2", "ElasticIP", "ebs_volumes"...) onto the supported names.
+
+    Returns (types to check, values that could not be mapped). Nothing usable means "check everything",
+    so a wrong name can never turn into a silent "no unused resources found".
+    """
+    if not resource_types:
+        return list(UNUSED_RESOURCE_TYPES), []
+    if isinstance(resource_types, str):
+        resource_types = resource_types.replace(";", ",").split(",")
+    normalized, unknown = [], []
+    for value in resource_types:
+        key = "".join(ch for ch in str(value).lower() if ch.isalnum())
+        if key in ("all", "any"):
+            return list(UNUSED_RESOURCE_TYPES), unknown
+        mapped = _UNUSED_RESOURCE_ALIASES.get(key)
+        if mapped is None:
+            unknown.append(str(value))
+        elif mapped not in normalized:
+            normalized.append(mapped)
+    if not normalized:
+        return list(UNUSED_RESOURCE_TYPES), unknown
+    return normalized, unknown
+
+
 def _find_unused_ebs_volumes(region: str) -> List[Dict]:
     """Find unattached EBS volumes"""
     try:
@@ -383,7 +594,8 @@ def _find_unused_elastic_ips(region: str) -> List[Dict]:
         
         unused_eips = []
         for address in addresses_response['Addresses']:
-            if 'InstanceId' not in address and 'NetworkInterfaceId' not in address:
+            # Emulators return these keys with empty values, so test truthiness, not presence
+            if not (address.get('AssociationId') or address.get('InstanceId') or address.get('NetworkInterfaceId')):
                 unused_eips.append({
                     "allocation_id": address.get('AllocationId'),
                     "public_ip": address.get('PublicIp'),
@@ -672,13 +884,13 @@ def analyze_resource_costs(
                 
                 # Get cost data via MCP client
                 if mcp_client:
-                    cost_response = asyncio.run(mcp_client.get_cost_and_usage(
+                    cost_response = mcp_client.get_cost_and_usage(
                         start_date=start_date,
                         end_date=end_date,
                         granularity="MONTHLY",
                         group_by=[{"Type": "DIMENSION", "Key": "SERVICE"}],
                         metrics=["BlendedCost", "UsageQuantity"]
-                    ))
+                    )
                     
                     if cost_response.get('status') == 'success':
                         service_costs = _process_cost_explorer_data(cost_response.get('data', {}), service_name)
@@ -725,7 +937,9 @@ def get_unused_resources(
     
     Args:
         regions: Regions to scan (if None, uses current region)
-        resource_types: Types of resources to check for unused status
+        resource_types: Types to check. Valid values: "EBS" (unattached volumes),
+            "EIP" (unassociated Elastic IPs), "RDS_Snapshots" (old snapshots),
+            "EC2_Stopped" (stopped instances). Omit it to check all of them.
         age_threshold_days: Minimum age in days for a resource to be considered for cleanup
     
     Returns:
@@ -735,8 +949,7 @@ def get_unused_resources(
         if regions is None:
             regions = [os.getenv("AWS_DEFAULT_REGION", "us-east-1")]
         
-        if resource_types is None:
-            resource_types = ['EBS', 'EIP', 'RDS_Snapshots', 'EC2_Stopped']
+        resource_types, unknown_types = _normalize_unused_resource_types(resource_types)
         
         unused_analysis = {
             "scan_timestamp": datetime.now().isoformat(),
@@ -747,6 +960,8 @@ def get_unused_resources(
             "unused_by_category": {},
             "immediate_savings_opportunities": []
         }
+        if unknown_types:
+            unused_analysis["ignored_resource_types"] = unknown_types
         
         total_waste = 0.0
         total_unused = 0
@@ -888,7 +1103,10 @@ def calculate_resource_utilization(
                 utilization_analysis["rightsizing_recommendations"]
             )
         else:
-            utilization_analysis["error"] = utilization_data.get('error', 'Unknown error')
+            return {
+                "status": "error",
+                "error": utilization_data.get('error', 'Unknown error')
+            }
         
         return {
             "status": "success",
@@ -1068,19 +1286,37 @@ def _generate_cleanup_recommendations(unused_analysis: Dict[str, Any]) -> List[D
     return recommendations
 
 
+_UNDERUTILIZED_CPU_PERCENT = 20.0
+
+
 def _analyze_ec2_utilization(resource_ids: List[str], days: int, threshold: float) -> Dict[str, Any]:
-    """Analyze EC2 instance utilization"""
+    """Bucket EC2 instances by their average CloudWatch CPU over the period"""
     try:
-        # Mock data for demo - in reality would use CloudWatch
+        metrics = _get_ec2_utilization_metrics(boto3.client('cloudwatch'), resource_ids, days)
+        if metrics.get("status") != "success":
+            return {"status": "error", "error": metrics.get("error", "CloudWatch metrics unavailable")}
+        
+        distribution = {"underutilized": [], "well_utilized": [], "overutilized": []}
+        without_metrics = []
+        for instance_id, data in metrics.get("utilization_data", {}).items():
+            avg_cpu = data.get("avg_cpu_utilization")
+            if avg_cpu is None:
+                without_metrics.append(instance_id)
+                continue
+            entry = {"instance_id": instance_id, "avg_cpu": avg_cpu, "max_cpu": data.get("max_cpu_utilization")}
+            if avg_cpu < min(_UNDERUTILIZED_CPU_PERCENT, threshold):
+                distribution["underutilized"].append(entry)
+            elif avg_cpu > max(90.0, threshold):
+                distribution["overutilized"].append(entry)
+            else:
+                distribution["well_utilized"].append(entry)
+        
         return {
             "status": "success",
             "analysis": {
-                "total_resources_analyzed": len(resource_ids) if resource_ids else 5,
-                "utilization_distribution": {
-                    "underutilized": [{"instance_id": "i-123", "avg_cpu": 15.2}],
-                    "well_utilized": [{"instance_id": "i-456", "avg_cpu": 75.3}],
-                    "overutilized": []
-                }
+                "total_resources_analyzed": sum(len(bucket) for bucket in distribution.values()),
+                "utilization_distribution": distribution,
+                "instances_without_metrics": without_metrics,
             }
         }
     except Exception as e:
@@ -1088,32 +1324,18 @@ def _analyze_ec2_utilization(resource_ids: List[str], days: int, threshold: floa
 
 
 def _analyze_rds_utilization(resource_ids: List[str], days: int, threshold: float) -> Dict[str, Any]:
-    """Analyze RDS instance utilization"""
+    """RDS utilization buckets are not implemented; say so instead of returning sample figures"""
     return {
-        "status": "success",
-        "analysis": {
-            "total_resources_analyzed": len(resource_ids) if resource_ids else 3,
-            "utilization_distribution": {
-                "underutilized": [{"db_instance": "mydb-1", "avg_cpu": 25.1}],
-                "well_utilized": [{"db_instance": "mydb-2", "avg_cpu": 68.9}],
-                "overutilized": []
-            }
-        }
+        "status": "error",
+        "error": "RDS utilization analysis is not implemented. Use get_resource_utilization_metrics for raw RDS CloudWatch metrics."
     }
 
 
 def _analyze_ebs_utilization(resource_ids: List[str], days: int) -> Dict[str, Any]:
-    """Analyze EBS volume utilization"""
+    """EBS utilization buckets are not implemented; say so instead of returning sample figures"""
     return {
-        "status": "success",
-        "analysis": {
-            "total_resources_analyzed": len(resource_ids) if resource_ids else 8,
-            "utilization_distribution": {
-                "underutilized": [{"volume_id": "vol-123", "usage_percent": 15}],
-                "well_utilized": [{"volume_id": "vol-456", "usage_percent": 85}],
-                "overutilized": []
-            }
-        }
+        "status": "error",
+        "error": "EBS utilization analysis is not implemented. Use get_unused_resources to find unattached volumes."
     }
 
 
@@ -1128,7 +1350,7 @@ def _generate_rightsizing_recommendations(utilization_data: Dict[str, Any], reso
             "resource_id": resource.get('instance_id') or resource.get('db_instance') or resource.get('volume_id'),
             "current_type": "unknown",
             "recommended_action": "downsize",
-            "potential_savings": "$25/month"
+            "potential_savings": "not estimated (needs pricing data)"
         })
     
     return recommendations

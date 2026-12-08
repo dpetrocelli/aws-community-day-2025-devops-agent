@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import shutil
+from pathlib import Path
 import json
 from datetime import datetime
 
@@ -29,6 +30,14 @@ from aws_devops_agent.tools.aws_terraform.terraform_analysis import (
 def create_sample_terraform_project():
     """Create a sample Terraform project for demonstration"""
     project_dir = tempfile.mkdtemp(prefix="terraform_demo_")
+
+    # Prefer the versioned demo project: it ships a real plan (plan-detailed.json)
+    example = Path(__file__).resolve().parents[2] / "examples" / "terraform-demo"
+    if (example / "main.tf").exists():
+        for name in ("main.tf", ".terraform.lock.hcl", "plan-detailed.json"):
+            if (example / name).exists():
+                shutil.copy(example / name, project_dir)
+        return project_dir
     
     # Create main.tf
     main_tf = '''
@@ -281,10 +290,11 @@ def demo_terraform_analysis():
         if analysis_result["status"] == "success":
             print("   ✅ Project analysis completed successfully")
             data = analysis_result["data"]
-            print(f"   📊 Environment: {data['environment']}")
-            print(f"   📅 Analysis timestamp: {data['analysis_timestamp']}")
+            print(f"   📊 Environment: {analysis_result['environment']}")
+            print(f"   📅 Analysis timestamp: {analysis_result['analysis_timestamp']}")
             print(f"   💰 Cost impact: {analysis_result.get('cost_impact', 'N/A')}")
-            print(f"   📋 Recommendations: {len(data.get('recommendations', []))}")
+            print(f"   📋 Recommendations: {len(analysis_result.get('recommendations', []))}")
+            print(f"   🔒 Security issues: {data['security_analysis']['total_issues']}")
         else:
             print(f"   ⚠️  Project analysis: {analysis_result['status']}")
             print(f"   📝 Error: {analysis_result.get('error', 'Unknown error')}")

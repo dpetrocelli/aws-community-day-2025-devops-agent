@@ -25,19 +25,23 @@ classifiers = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "mcp",
-    "strands-agents",
-    "bedrock-agentcore",
-    "boto3",
-    "pandas",
-    "openpyxl",
+    "mcp>=1.20",
+    "strands-agents>=1.20",
+    "bedrock-agentcore>=1.0",
+    "boto3>=1.40",
+    "pandas>=2.2",
+    "openpyxl>=3.1",
 ]
 
 [project.optional-dependencies]
+# Local model through Ollama (MODEL_PROVIDER=ollama), no AWS account needed
+ollama = [
+    "ollama>=0.4.8",
+]
 dev = [
-    "pytest>=7.0",
-    "pytest-asyncio",
-    "pytest-cov",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
     "black",
     "isort",
     "flake8",
@@ -79,13 +83,14 @@ disallow_untyped_defs = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = [
     "--strict-markers",
     "--strict-config",
-    "--cov=src",
-    "--cov-report=html",
-    "--cov-report=term-missing",
+    "--import-mode=importlib",
 ]

@@ -57,18 +57,18 @@ class TestConfigurationManagement:
         config = get_config()
         assert config is not None
         assert hasattr(config, 'model')
-        assert config.model.model_id == "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+        assert config.model.model_id == "us.anthropic.claude-sonnet-5-5"
     
     def test_load_config_with_defaults(self):
         """Test loading configuration with default values"""
         config = get_config()
         
         assert config is not None
-        assert config.model.model_id == "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+        assert config.model.model_id == "us.anthropic.claude-sonnet-5-5"
         assert config.aws_region == "us-east-1"
     
     @patch.dict('os.environ', {
-        'STRANDS_MODEL': 'claude-4',
+        'STRANDS_MODEL': 'claude-sonnet-4.6',
         'AWS_REGION': 'us-west-2',
         'DEBUG_MODE': 'true'
     })
@@ -77,7 +77,7 @@ class TestConfigurationManagement:
         config = get_config()
         
         assert config is not None
-        assert config.model.model_id == "us.anthropic.claude-sonnet-4-20250514-v1:0"
+        assert config.model.model_id == "us.anthropic.claude-sonnet-4-6"
         assert config.aws_region == "us-west-2"
     
     def test_get_config_function(self):
@@ -226,7 +226,10 @@ class TestAWSComplianceTools:
             {"type": "RDS", "config": {"encrypted": True}}
         ]
         
-        result = check_compliance_standards("SOC2", resource_configs, "us-east-1")
+        from aws_devops_agent.tools.aws_compliance import security
+        no_findings = {name: (lambda region: {"findings": [], "remediation": ""}) for name in security._COMPLIANCE_EVALUATORS}
+        with patch.dict(security._COMPLIANCE_EVALUATORS, no_findings):
+            result = check_compliance_standards("SOC2", resource_configs, "us-east-1")
         
         assert result["status"] == "success"
         assert result["compliance_standard"] == "SOC2"
@@ -274,39 +277,9 @@ class TestAWSComplianceTools:
 class TestMultiAccountTools:
     """Test multi-account AWS management tools"""
     
-    @pytest.mark.skipif(not has_aws_credentials(), reason="AWS credentials not available")
-    def test_list_cross_account_resources(self):
-        """Test cross-account resource listing"""
-        from aws_devops_agent.tools.aws_cost.multi_account import list_cross_account_resources
-        
-        result = list_cross_account_resources("EC2", ["123456789012"], ["us-east-1"])
-        
-        # Function may return error if AWS credentials not available
-        assert result["status"] in ["success", "error"]
-        if result["status"] == "success":
-            assert result["resource_type"] == "EC2"
-            assert result["accounts_scanned"] == 1
-            assert result["regions_scanned"] == 1
-            assert "resource_inventory" in result
-    
-    @pytest.mark.skipif(not has_aws_credentials(), reason="AWS credentials not available")
-    def test_execute_cross_account_operation(self):
-        """Test cross-account operation execution"""
-        from aws_devops_agent.tools.aws_cost.multi_account import execute_cross_account_operation
-        
-        result = execute_cross_account_operation(
-            "patch",
-            ["123456789012", "123456789013"],
-            {"patch_type": "security"}
-        )
-        
-        # Function may return error if AWS credentials not available
-        assert result["status"] in ["success", "error"]
-        if result["status"] == "success":
-            assert result["operation"] == "patch"
-            assert len(result["target_accounts"]) == 2
-            assert "overall_success_rate" in result
-    
+    # list_cross_account_resources, execute_cross_account_operation, analyze_account_costs and
+    # monitor_cross_account_compliance are covered offline in tests/unit/test_multi_account.py.
+
     @pytest.mark.skipif(not has_aws_credentials(), reason="AWS credentials not available")
     def test_generate_multi_account_report(self):
         """Test multi-account report generation"""
@@ -322,82 +295,8 @@ class TestMultiAccountTools:
             assert result["cost_analysis"] is not None  # include_costs=True
 
 
-class TestGitHubIntegrationTools:
-    """Test GitHub integration and PR automation tools"""
-    
-    @pytest.mark.skipif(not has_github_token(), reason="GitHub token not available")
-    def test_create_optimization_pull_request(self):
-        """Test optimization PR creation"""
-        from aws_devops_agent.tools.github.integration import create_optimization_pull_request
-        
-        changes = {
-            "monthly_savings": 150.0,
-            "annual_savings": 1800.0,
-            "affected_resources": ["i-12345", "i-67890"],
-            "specific_changes": ["Right-size t3.large to t3.medium", "Enable reserved instances"]
-        }
-        
-        result = create_optimization_pull_request(
-            "myorg/infrastructure",
-            "cost",
-            changes,
-            "cost-optimization-jan2024"
-        )
-        
-        assert result["status"] == "success"
-        assert result["optimization_type"] == "cost"
-        assert result["pr_number"] == 42
-        assert "pr_url" in result
-        assert result["cost_analysis"]["monthly_savings"] == 150.0
-    
-    @pytest.mark.skipif(not has_github_token(), reason="GitHub token not available")
-    def test_update_iac_via_github(self):
-        """Test IaC updates via GitHub"""
-        from aws_devops_agent.tools.github.integration import update_iac_via_github
-        
-        updates = {
-            "resources": ["aws_instance.web", "aws_rds_instance.db"],
-            "configurations": ["instance_type", "storage_encrypted"],
-            "workspace": "production"
-        }
-        
-        result = update_iac_via_github(
-            "myorg/terraform-infrastructure",
-            "terraform",
-            updates,
-            "platform-team"
-        )
-        
-        assert result["status"] == "success"
-        assert result["iac_tool"] == "terraform"
-        assert result["terraform_specific"]["workspace"] == "production"
-        assert "validation_steps" in result["terraform_specific"]
-    
-    @pytest.mark.skipif(not has_github_token(), reason="GitHub token not available")
-    def test_list_infrastructure_repositories(self):
-        """Test infrastructure repository listing"""
-        from aws_devops_agent.tools.github.integration import list_infrastructure_repositories
-        
-        result = list_infrastructure_repositories("myorg", "terraform", False)
-        
-        assert result["status"] == "success"
-        assert result["organization"] == "myorg"
-        assert result["repository_type"] == "terraform"
-        assert "repositories" in result
-        assert "statistics" in result
-    
-    @pytest.mark.skipif(not has_github_token(), reason="GitHub token not available")
-    def test_monitor_infrastructure_prs(self):
-        """Test infrastructure PR monitoring"""
-        from aws_devops_agent.tools.github.integration import monitor_infrastructure_prs
-        
-        result = monitor_infrastructure_prs("myorg/infrastructure", "open", 7)
-        
-        assert result["status"] == "success"
-        assert result["monitoring_scope"] == "open"
-        assert result["monitoring_period"] == "7 days"
-        assert "pr_statistics" in result
-        assert "risk_analysis" in result
+# GitHub pull request tools are covered offline (dry run and a fake MCP client) in
+# tests/unit/test_talk_demos.py.
 
 
 class TestBedrockAgentCoreIntegration:

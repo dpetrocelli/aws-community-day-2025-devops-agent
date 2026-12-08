@@ -78,18 +78,16 @@ make mcp-stop
 **Manual Installation (Alternative)**
 ```bash
 # Install manually
-uv tool install awslabs.cost-explorer-mcp-server@latest
+uv tool install awslabs.billing-cost-management-mcp-server@latest
 uv tool install awslabs.cloudwatch-mcp-server@latest
 uv tool install awslabs.aws-pricing-mcp-server@latest
-uv tool install awslabs.terraform-mcp-server@latest
 uv tool install awslabs.dynamodb-mcp-server@latest
 # Note: GitHub MCP server requires Docker (ghcr.io/github/github-mcp-server)
 
 # Or run directly
-uvx awslabs.cost-explorer-mcp-server@latest
+uvx awslabs.billing-cost-management-mcp-server@latest
 uvx awslabs.cloudwatch-mcp-server@latest
 uvx awslabs.aws-pricing-mcp-server@latest
-uvx awslabs.terraform-mcp-server@latest
 uvx awslabs.dynamodb-mcp-server@latest
 # Note: GitHub MCP server requires Docker: docker run ghcr.io/github/github-mcp-server
 ```
@@ -406,10 +404,10 @@ Total downtime: < 5 minutes
 - `scan_security_vulnerabilities` - Vulnerability scanning
 
 ### **🌐 Multi-Account Tools**
-- `list_cross_account_resources` - Cross-account resource discovery
-- `execute_cross_account_operation` - Multi-account operations
+- `list_cross_account_resources` - Live inventory (EC2, EBS, RDS, S3, Lambda) across accounts, through the roles in `CROSS_ACCOUNT_ROLES`
+- `execute_cross_account_operation` - `validate_access` (read-only) and `tag_resources` (dry run unless `ALLOW_CROSS_ACCOUNT_WRITES=true`)
 - `generate_multi_account_report` - Organization-wide reporting
-- `monitor_cross_account_compliance` - Cross-account compliance
+- `monitor_cross_account_compliance` - SOC2/HIPAA/PCI-DSS/ISO27001 technical checks per account and region
 
 ### **📱 GitHub Integration Tools**
 - `create_optimization_pull_request` - Automated PR creation
@@ -429,7 +427,7 @@ export AWS_PROFILE=production
 export BEDROCK_REGION=us-east-1
 
 # Agent Configuration
-export STRANDS_MODEL=claude-3.5-sonnet
+export STRANDS_MODEL=claude-sonnet-5.5
 export LOG_LEVEL=INFO
 export DEBUG_MODE=false
 

@@ -6,6 +6,7 @@ Integrates all AWS DevOps tools with Strands + MCP Servers
 
 import asyncio
 import os
+import re
 import sys
 import readline
 import atexit
@@ -24,6 +25,8 @@ from .config.aws_account_manager import get_aws_account_manager
 
 # Import all our AWS DevOps tools
 from .tools import *
+
+from .tools.github.integration import github_write_tool_calls, set_github_write_consent
 
 # Import security tools specifically
 from .tools.aws_security import (
@@ -108,7 +111,10 @@ class AWSDevOpsAgentV2:
         self.session_id = self._setup_session(session_id)
         self.safety_config = get_safety_config()
         
-        print(f"   📋 Model: {self.config.model.model_id}")
+        provider_label = "Ollama @ " + self.config.ollama_host if self.config.model_provider == "ollama" else "Amazon Bedrock"
+        print(f"   📋 Model: {self.config.model.model_id} ({provider_label})")
+        if os.getenv("AWS_ENDPOINT_URL"):
+            print(f"   🧪 AWS endpoint override: {os.getenv('AWS_ENDPOINT_URL')} (local emulator, not real AWS)")
         print(f"   🌍 Region: {self.config.aws_region}")
         if self.selected_account:
             print(f"   🏢 Account: {self.selected_account.account_id} ({self.selected_account.account_name or 'No name'})")
@@ -243,11 +249,12 @@ class AWSDevOpsAgentV2:
         # Setup Strands session manager with custom directory
         sessions_dir = self._get_project_sessions_dir()
         os.makedirs(sessions_dir, exist_ok=True)
+        os.chmod(sessions_dir, 0o700)  # conversation history: owner only
         
         # Check if FileSessionManager supports custom base directory
         try:
             # Try with base_dir parameter first
-            session_manager = FileSessionManager(session_id=self.session_id, base_dir=sessions_dir)
+            session_manager = FileSessionManager(session_id=self.session_id, storage_dir=sessions_dir)
         except TypeError:
             # Fall back to default behavior if base_dir is not supported
             session_manager = FileSessionManager(session_id=self.session_id)
@@ -273,6 +280,7 @@ class AWSDevOpsAgentV2:
             analyze_usage_based_optimization,
             
             # Live AWS Resources Tools  
+            scan_live_aws_resources,
             get_unused_resources,
             calculate_resource_utilization,
             analyze_resource_costs,
@@ -343,8 +351,9 @@ class AWSDevOpsAgentV2:
         ]
         
         # Create the agent with session management
+        self.tools_count = len(all_tools)
         self.agent = Agent(
-            model=self.config.model.model_id,
+            model=self._build_model(),
             tools=all_tools,
             name="AWS DevOps Agent v2",
             session_manager=session_manager,
@@ -436,62 +445,121 @@ Responde de manera concisa pero completa, integrando múltiples fuentes de datos
         
         print(f"✅ Agent ready with {len(all_tools)} AWS DevOps tools")
     
+    def _build_model(self):
+        """
+        Model for the Strands agent. Bedrock is the default (the model ID string is
+        resolved by Strands); MODEL_PROVIDER=ollama runs against a local Ollama server.
+        """
+        if self.config.model_provider == "ollama":
+            try:
+                from strands.models.ollama import OllamaModel
+            except ImportError as e:
+                raise RuntimeError(
+                    "MODEL_PROVIDER=ollama needs the optional dependency: "
+                    "pip install 'aws-devops-agent[ollama]' (or pip install ollama)"
+                ) from e
+            return OllamaModel(
+                host=self.config.ollama_host,
+                model_id=self.config.model.model_id,
+                temperature=self.config.model.temperature,
+                max_tokens=self.config.model.max_tokens,
+            )
+        return self.config.model.model_id
+
+    # Requests that write to GitHub or change infrastructure. Matched as whole words so
+    # that "alternatives" or "exchange" do not trip the check.
+    DANGEROUS_PATTERNS = (
+        r"pull requests?", r"prs?", r"push(?:es|ed|ing)?", r"commit(?:s|ted|ting)?",
+        r"merge[sd]?", r"deploy(?:s|ed|ing|ment)?", r"terraform apply",
+        r"modif(?:y|ies|ied)",
+        r"update[sd]? (?:the |my )?(?:infrastructure|repo(?:sitory)?|code|stack|resources?)",
+        r"change[sd]? (?:the |my )?(?:infrastructure|repo(?:sitory)?|code|stack|resources?)",
+    )
+    CONFIRMED_NOTE = (
+        "\n\n[The user explicitly confirmed this action in the CLI. "
+        "Proceed without asking for confirmation again.]"
+    )
+
+    FOLLOW_UP_NOTE = (
+        "You have not called any GitHub tool yet. If you have what you need, call "
+        "create_optimization_pull_request now with the repository, a title and the "
+        "recommendations as the description. If something is missing, say exactly what."
+    )
+
     def _check_message_safety(self, message: str) -> Dict[str, Any]:
         """Check if a message contains dangerous actions that require consent"""
         message_lower = message.lower()
-        
-        # Check for dangerous patterns
-        dangerous_patterns = [
-            "create pull request",
-            "create pr",
-            "push to",
-            "commit changes",
-            "modify infrastructure",
-            "deploy",
-            "update",
-            "change",
-            "alter",
-            "pull request",
-            "pr with",
-            "push",
-            "commit",
-            "modify",
-            "deploy"
-        ]
-        
-        for pattern in dangerous_patterns:
-            if pattern in message_lower:
+
+        for pattern in self.DANGEROUS_PATTERNS:
+            match = re.search(rf"\b(?:{pattern})\b", message_lower)
+            if match:
                 return {
                     "safe": False,
                     "requires_consent": True,
-                    "dangerous_pattern": pattern,
-                    "message": f"⚠️  DANGER: Message contains '{pattern}' which requires explicit user consent!",
+                    "dangerous_pattern": match.group(0),
+                    "message": f"⚠️  DANGER: Message contains '{match.group(0)}' which requires explicit user consent!",
                     "recommendation": "Ask the user to explicitly confirm this action before proceeding."
                 }
-        
+
         return {
             "safe": True,
             "requires_consent": False,
             "message": "Message appears safe to process"
         }
-    
-    async def chat(self, message: str) -> str:
-        """Process a chat message through the agent"""
+
+    async def chat(self, message: str, confirmed: bool = False) -> str:
+        """
+        Process a chat message through the agent. Messages asking for a write action
+        (pull request, push, deploy...) are refused unless confirmed=True.
+        """
         if not self.agent:
             return "❌ Agent not initialized properly"
-        
+
         try:
             # Safety check for dangerous actions
             safety_check = self._check_message_safety(message)
             if not safety_check["safe"]:
-                return f"🔒 SAFETY CHECK FAILED\n\n{safety_check['message']}\n\n{safety_check['recommendation']}\n\nPlease explicitly confirm this action if you want to proceed."
-            
+                if not confirmed:
+                    return (
+                        f"🔒 SAFETY CHECK FAILED\n\n{safety_check['message']}\n\n{safety_check['recommendation']}\n\n"
+                        "Please explicitly confirm this action if you want to proceed: answer 'yes' in "
+                        "interactive mode, or pass --yes (make query ... AGENT_CONFIRM=yes) for a single query."
+                    )
+                message += self.CONFIRMED_NOTE
+
+            # Tool-level gate: even if the model decides on its own to open a pull request
+            # while answering a read-only question, the GitHub write tools refuse.
+            set_github_write_consent(confirmed and not safety_check["safe"])
             print(f"🗣️  Processing: {message}")
-            response = self.agent(message)
+            write_request = confirmed and not safety_check["safe"]
+            calls_before = github_write_tool_calls()
+            try:
+                response = self.agent(message)
+                # Small models sometimes announce "now I will create the pull request" and
+                # end their turn without calling the tool. Ask once to carry it out.
+                if write_request and github_write_tool_calls() == calls_before:
+                    response = self.agent(self.FOLLOW_UP_NOTE)
+            finally:
+                set_github_write_consent(None)
             return str(response)
         except Exception as e:
-            return f"❌ Error processing message: {str(e)}"
-    
+            hint = ""
+            if "maximum token limit" in str(e) and self.config.model_provider == "ollama":
+                hint = "\n💡 Raise the output limit for the local model: OLLAMA_MAX_TOKENS=16000 (default 8192)"
+            return f"❌ Error processing message: {str(e)}{hint}"
+
+    def _ask_consent(self, message: str) -> bool:
+        """Interactive mode: explain why consent is needed and ask for an explicit yes."""
+        safety_check = self._check_message_safety(message)
+        if safety_check["safe"]:
+            return False
+        print(f"🔒 {safety_check['message']}")
+        try:
+            answer = input("   Type 'yes' to confirm, anything else to cancel: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return answer in ("yes", "y", "si", "sí")
+
     def _get_multiline_input(self) -> str:
         """Get multi-line input from user"""
         print("📝 Multi-line input mode activated. Type your text, then type \"'''\" on a new line to finish:")
@@ -592,8 +660,15 @@ Responde de manera concisa pero completa, integrando múltiples fuentes de datos
                 if not user_input:
                     continue
                 
+                confirmed = False
+                if not self._check_message_safety(user_input)["safe"]:
+                    confirmed = self._ask_consent(user_input)
+                    if not confirmed:
+                        print("❌ Cancelled: nothing was done.\n")
+                        continue
+
                 print("🤖 Thinking...")
-                response = asyncio.run(self.chat(user_input))
+                response = asyncio.run(self.chat(user_input, confirmed=confirmed))
                 print(f"🤖 {response}\n")
                 
             except KeyboardInterrupt:
@@ -820,7 +895,8 @@ Responde de manera concisa pero completa, integrando múltiples fuentes de datos
             "agent_ready": self.agent is not None,
             "model": self.config.model.model_id,
             "aws_region": self.config.aws_region,
-            "tools_count": 65,  # Total tools available (20 + 11 MCP AWS tools + 4 CDK tools + 5 Terraform tools + 8 reporting tools + 17 security tools)
+            "model_provider": self.config.model_provider,
+            "tools_count": getattr(self, "tools_count", 0),
             "capabilities": [
                 "Cost optimization",
                 "IaC analysis (Terraform, CloudFormation, CDK)", 
@@ -842,6 +918,9 @@ def main():
     parser.add_argument("--session-id", type=str, help="Session ID ('new' for new session)")
     parser.add_argument("--no-account-selection", action="store_true",
                        help="Skip interactive account selection (use environment variables only)")
+    parser.add_argument("--yes", action="store_true",
+                       help="With --query: confirm a write action (pull request, push, deploy...) "
+                            "up front. Same as AGENT_CONFIRM=yes")
     
     args = parser.parse_args()
     
@@ -856,7 +935,8 @@ def main():
         if args.query:
             # Single query mode
             print(f"🗣️  Query: {args.query}")
-            response = asyncio.run(agent.chat(args.query))
+            confirmed = args.yes or os.getenv("AGENT_CONFIRM", "").strip().lower() in ("1", "true", "yes")
+            response = asyncio.run(agent.chat(args.query, confirmed=confirmed))
             print(f"🤖 Response:\n{response}")
         elif args.mode == "demo":
             # Demo mode

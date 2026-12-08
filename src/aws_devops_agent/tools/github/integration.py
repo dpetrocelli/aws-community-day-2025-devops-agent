@@ -3,15 +3,18 @@ GitHub Integration Tools - MCP Client Based
 Simple wrapper functions that use GitHub MCP Server
 """
 
-from typing import Dict, Any
+import os
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 from datetime import datetime
 from strands import tool
 
 # Import MCP client for GitHub MCP Server communication
 try:
-    from ...mcp_clients.mcp_client import mcp_client
+    from ...mcp_clients.mcp_client import mcp_client, parse_tool_result
 except ImportError:
     mcp_client = None
+    parse_tool_result = None
 
 
 @tool
@@ -134,7 +137,11 @@ def create_branch_simple(
             return {"status": "error", "error": "Repository must be in 'owner/repo' format"}
         
         owner, repo = repository.split('/', 1)
-        
+
+        refusal = _consent_refusal()
+        if refusal:
+            return refusal
+
         # Get GitHub MCP client and create branch
         github_client = mcp_client.get_github_client()
         if not github_client:
@@ -360,66 +367,202 @@ def list_repository_branches(repository: str, page: int = 1, per_page: int = 30)
         }
 
 
+def _github_token_configured() -> bool:
+    """True when a GitHub token is available in the environment or the project config file."""
+    if os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN"):
+        return True
+    config_file = Path("src/aws_devops_agent/config/.env")
+    try:
+        return any(
+            line.startswith("GITHUB_PERSONAL_ACCESS_TOKEN=") and line.split("=", 1)[1].strip()
+            for line in config_file.read_text().splitlines()
+        )
+    except OSError:
+        return False
+
+
+def github_dry_run_reason() -> Optional[str]:
+    """
+    Why GitHub write operations are previewed instead of executed, or None when they
+    run for real. GITHUB_DRY_RUN=true forces a preview; so does a missing token.
+    """
+    if os.getenv("GITHUB_DRY_RUN", "").strip().lower() in ("1", "true", "yes"):
+        return "GITHUB_DRY_RUN is set"
+    if not _github_token_configured():
+        return "GITHUB_PERSONAL_ACCESS_TOKEN is not configured"
+    return None
+
+
+# Consent for GitHub write tools. None: not managed (library or API use, the caller is
+# responsible). The CLI sets it for every message: True only when the user confirmed a
+# write request, False otherwise.
+_write_consent: Optional[bool] = None
+
+
+def set_github_write_consent(value: Optional[bool]) -> None:
+    """Allow (True), forbid (False) or stop managing (None) GitHub write operations."""
+    global _write_consent
+    _write_consent = value
+
+
+# Number of times a GitHub write tool was invoked (the CLI uses it to notice that a
+# confirmed write request ended without the model calling any of them).
+_write_tool_calls = 0
+
+
+def github_write_tool_calls() -> int:
+    return _write_tool_calls
+
+
+def _consent_refusal() -> Optional[Dict[str, Any]]:
+    """Error result when the current message was not confirmed as a write request."""
+    global _write_tool_calls
+    _write_tool_calls += 1
+    if _write_consent is False:
+        return {
+            "status": "consent_required",
+            "error": "The user did not ask for a GitHub write action in this message, so nothing was done.",
+            "recommendation": (
+                "Do not retry. Tell the user what you would change and that they can ask "
+                "explicitly for a pull request, which they will be asked to confirm."
+            ),
+        }
+    return None
+
+
+def _split_repository(repository: str) -> Optional[Tuple[str, str]]:
+    owner, _, repo = (repository or "").partition("/")
+    return (owner, repo) if owner and repo and "/" not in repo else None
+
+
+def _call_github(github_client: Any, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """Call one GitHub MCP tool and normalize the answer to {"status", "data"|"error"}."""
+    result = github_client.call_tool_sync(tool_use_id=f"github-{name}", name=name, arguments=arguments)
+    return parse_tool_result(result)
+
+
 @tool
 def create_optimization_pull_request(
     repository: str,
     title: str,
     description: str,
     base_branch: str = "main",
-    head_branch: str = None
+    head_branch: str = None,
+    file_path: str = None,
+    file_content: str = None
 ) -> Dict[str, Any]:
     """
-    Create a pull request for infrastructure optimization changes
-    
+    Create a pull request with optimization or security recommendations.
+
+    Creates a branch, commits one file to it (the recommendations as Markdown, or the
+    file given in file_path/file_content) and opens the pull request. Only call this
+    after the user explicitly asked for a pull request.
+
+    Without a GitHub token, or with GITHUB_DRY_RUN=true, nothing is sent to GitHub:
+    the result has status "dry_run" and describes what would have been created.
+
     Args:
         repository: GitHub repository in format 'owner/repo'
         title: PR title
-        description: PR description with optimization details
+        description: PR description with the recommendations (Markdown)
         base_branch: Target branch (default: main)
         head_branch: Source branch (auto-generated if not provided)
-    
+        file_path: Path of the file to commit (default: docs/optimization/<head_branch>.md)
+        file_content: Content of that file (default: the PR description)
+
     Returns:
         Dict containing PR creation status and details
     """
     try:
-        if not mcp_client:
+        parsed = _split_repository(repository)
+        if not parsed:
+            return {"status": "error", "error": "Repository must be in 'owner/repo' format"}
+        owner, repo = parsed
+
+        refusal = _consent_refusal()
+        if refusal:
+            return refusal
+
+        if not head_branch:
+            head_branch = f"optimization-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        file_path = file_path or f"docs/optimization/{head_branch}.md"
+        file_content = file_content or f"# {title}\n\n{description}\n"
+
+        plan = {
+            "repository": repository,
+            "base_branch": base_branch,
+            "head_branch": head_branch,
+            "title": title,
+            "description": description,
+            "files": [{"path": file_path, "bytes": len(file_content.encode("utf-8"))}],
+        }
+
+        dry_run_reason = github_dry_run_reason()
+        if dry_run_reason:
+            return {
+                "status": "dry_run",
+                "message": f"Dry run ({dry_run_reason}): nothing was sent to GitHub.",
+                "would_do": [
+                    f"Create branch '{head_branch}' from '{base_branch}' in {repository}",
+                    f"Commit '{file_path}' to '{head_branch}'",
+                    f"Open pull request '{title}' ({head_branch} -> {base_branch})",
+                ],
+                "pull_request_preview": plan,
+                "how_to_run_for_real": "Set GITHUB_PERSONAL_ACCESS_TOKEN (and leave GITHUB_DRY_RUN unset)",
+                "data_source": "Dry run (no GitHub call)",
+            }
+
+        github_client = mcp_client.get_github_client() if mcp_client else None
+        if not github_client:
             return {
                 "status": "error",
                 "error": "GitHub MCP client not available",
-                "suggestion": "Ensure GitHub MCP server is running and configured"
+                "suggestion": "Ensure GitHub MCP server is running and configured",
             }
-        
-        # Generate head branch name if not provided
-        if not head_branch:
-            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            head_branch = f"optimization-{timestamp}"
-        
-        # Create branch first
-        branch_result = create_branch_simple(repository, head_branch, base_branch)
-        if branch_result.get("status") != "success":
-            return {
-                "status": "error",
-                "error": f"Failed to create branch: {branch_result.get('error')}",
-                "suggestion": "Check repository permissions and branch name"
-            }
-        
-        # Note: Full PR creation would require additional MCP server capabilities
-        # For now, return success with instructions
+
+        with github_client:
+            branch = _call_github(github_client, "create_branch", {
+                "owner": owner, "repo": repo, "branch": head_branch, "from_branch": base_branch,
+            })
+            if branch["status"] != "success":
+                return {
+                    "status": "error",
+                    "error": f"Failed to create branch: {branch.get('error')}",
+                    "suggestion": "Check repository permissions and branch name",
+                }
+
+            commit = _call_github(github_client, "create_or_update_file", {
+                "owner": owner, "repo": repo, "branch": head_branch, "path": file_path,
+                "content": file_content, "message": title,
+            })
+            if commit["status"] != "success":
+                return {
+                    "status": "error",
+                    "error": f"Branch '{head_branch}' was created but the commit failed: {commit.get('error')}",
+                    "branch_created": head_branch,
+                }
+
+            pull_request = _call_github(github_client, "create_pull_request", {
+                "owner": owner, "repo": repo, "title": title, "body": description,
+                "head": head_branch, "base": base_branch,
+            })
+            if pull_request["status"] != "success":
+                return {
+                    "status": "error",
+                    "error": f"Branch '{head_branch}' was pushed but the pull request failed: {pull_request.get('error')}",
+                    "branch_created": head_branch,
+                }
+
+        data = pull_request.get("data") if isinstance(pull_request.get("data"), dict) else {}
         return {
             "status": "success",
-            "repository": repository,
+            **plan,
             "branch_created": head_branch,
-            "base_branch": base_branch,
-            "title": title,
-            "description": description,
-            "next_steps": [
-                f"1. Push your optimization changes to branch '{head_branch}'",
-                f"2. Create PR from '{head_branch}' to '{base_branch}'",
-                f"3. Use GitHub UI or API to complete PR creation"
-            ],
-            "data_source": "GitHub MCP Server"
+            "pr_number": data.get("number"),
+            "pr_url": data.get("html_url") or data.get("url"),
+            "data_source": "GitHub MCP Server",
         }
-        
+
     except Exception as e:
         return {
             "status": "error",
@@ -434,47 +577,86 @@ def update_iac_via_github(
     file_path: str,
     content: str,
     commit_message: str,
-    branch: str = "main"
+    branch: str = None
 ) -> Dict[str, Any]:
     """
-    Update Infrastructure as Code files via GitHub
-    
+    Commit a new Infrastructure as Code file to a new branch of a GitHub repository.
+    It never writes to the default branch: open a pull request from the returned branch.
+
+    Without a GitHub token, or with GITHUB_DRY_RUN=true, nothing is sent to GitHub
+    and the result has status "dry_run".
+
     Args:
         repository: GitHub repository in format 'owner/repo'
-        file_path: Path to the IaC file to update
-        content: New content for the file
+        file_path: Path of the IaC file to create
+        content: Content for the file
         commit_message: Commit message describing the changes
-        branch: Target branch (default: main)
-    
+        branch: Branch to create and commit to (auto-generated if not provided)
+
     Returns:
         Dict containing update status and details
     """
     try:
-        if not mcp_client:
-            return {
-                "status": "error",
-                "error": "GitHub MCP client not available",
-                "suggestion": "Ensure GitHub MCP server is running and configured"
-            }
-        
-        # Note: Full file update would require additional MCP server capabilities
-        # For now, return success with instructions
-        return {
-            "status": "success",
+        parsed = _split_repository(repository)
+        if not parsed:
+            return {"status": "error", "error": "Repository must be in 'owner/repo' format"}
+        owner, repo = parsed
+
+        refusal = _consent_refusal()
+        if refusal:
+            return refusal
+
+        if not branch or branch in ("main", "master"):
+            branch = f"iac-update-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+        summary = {
             "repository": repository,
             "file_path": file_path,
             "branch": branch,
             "commit_message": commit_message,
             "content_preview": content[:200] + "..." if len(content) > 200 else content,
-            "next_steps": [
-                f"1. Create a new branch for changes",
-                f"2. Update file '{file_path}' with the provided content",
-                f"3. Commit changes with message: '{commit_message}'",
-                f"4. Push to branch and create PR"
-            ],
-            "data_source": "GitHub MCP Server"
         }
-        
+
+        dry_run_reason = github_dry_run_reason()
+        if dry_run_reason:
+            return {
+                "status": "dry_run",
+                "message": f"Dry run ({dry_run_reason}): nothing was sent to GitHub.",
+                "would_do": [
+                    f"Create branch '{branch}' in {repository}",
+                    f"Commit '{file_path}' with message '{commit_message}'",
+                ],
+                **summary,
+                "data_source": "Dry run (no GitHub call)",
+            }
+
+        github_client = mcp_client.get_github_client() if mcp_client else None
+        if not github_client:
+            return {
+                "status": "error",
+                "error": "GitHub MCP client not available",
+                "suggestion": "Ensure GitHub MCP server is running and configured",
+            }
+
+        with github_client:
+            created = _call_github(github_client, "create_branch", {"owner": owner, "repo": repo, "branch": branch})
+            if created["status"] != "success":
+                return {"status": "error", "error": f"Failed to create branch: {created.get('error')}", **summary}
+            commit = _call_github(github_client, "create_or_update_file", {
+                "owner": owner, "repo": repo, "branch": branch, "path": file_path,
+                "content": content, "message": commit_message,
+            })
+            if commit["status"] != "success":
+                return {"status": "error", "error": f"Commit failed: {commit.get('error')}", **summary}
+
+        return {
+            "status": "success",
+            **summary,
+            "branch_url": f"https://github.com/{repository}/tree/{branch}",
+            "next_steps": [f"Open a pull request from '{branch}' (create_optimization_pull_request or the GitHub UI)"],
+            "data_source": "GitHub MCP Server",
+        }
+
     except Exception as e:
         return {
             "status": "error",
@@ -490,39 +672,50 @@ def list_infrastructure_repositories(
 ) -> Dict[str, Any]:
     """
     List repositories that contain infrastructure code
-    
+
     Args:
-        organization: GitHub organization name (optional)
+        organization: GitHub organization or user name (optional)
         search_term: Search term to filter repositories (default: "infrastructure")
-    
+
     Returns:
         Dict containing list of infrastructure repositories
     """
     try:
-        if not mcp_client:
+        github_client = mcp_client.get_github_client() if mcp_client else None
+        if not github_client:
             return {
                 "status": "error",
                 "error": "GitHub MCP client not available",
-                "suggestion": "Ensure GitHub MCP server is running and configured"
+                "suggestion": "Set GITHUB_PERSONAL_ACCESS_TOKEN and make sure the GitHub MCP server is installed",
             }
-        
-        # Note: Full repository listing would require additional MCP server capabilities
-        # For now, return success with instructions
+
+        query = f"{search_term} org:{organization}" if organization else search_term
+        with github_client:
+            result = _call_github(github_client, "search_repositories", {"query": query, "perPage": 30})
+        if result["status"] != "success":
+            return {"status": "error", "error": f"Repository search failed: {result.get('error')}", "query": query}
+
+        data = result.get("data")
+        items = data.get("items", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+        repositories = [
+            {
+                "full_name": item.get("full_name") or item.get("name"),
+                "description": item.get("description"),
+                "private": item.get("private"),
+                "url": item.get("html_url"),
+                "default_branch": item.get("default_branch"),
+            }
+            for item in items if isinstance(item, dict)
+        ]
         return {
             "status": "success",
             "organization": organization,
             "search_term": search_term,
-            "repositories": [],
-            "message": "Repository listing requires additional MCP server capabilities",
-            "next_steps": [
-                "1. Use GitHub API directly to list repositories",
-                f"2. Search for repositories containing '{search_term}'",
-                "3. Filter by organization if specified",
-                "4. Return list of infrastructure repositories"
-            ],
-            "data_source": "GitHub MCP Server"
+            "total_repositories": len(repositories),
+            "repositories": repositories,
+            "data_source": "GitHub MCP Server",
         }
-        
+
     except Exception as e:
         return {
             "status": "error",
@@ -537,40 +730,59 @@ def monitor_infrastructure_prs(
     status: str = "open"
 ) -> Dict[str, Any]:
     """
-    Monitor pull requests related to infrastructure changes
-    
+    List pull requests of an infrastructure repository
+
     Args:
         repository: GitHub repository in format 'owner/repo'
         status: PR status to filter by (open, closed, all)
-    
+
     Returns:
-        Dict containing PR monitoring status and details
+        Dict containing the pull requests and their state
     """
     try:
-        if not mcp_client:
+        parsed = _split_repository(repository)
+        if not parsed:
+            return {"status": "error", "error": "Repository must be in 'owner/repo' format"}
+        owner, repo = parsed
+
+        github_client = mcp_client.get_github_client() if mcp_client else None
+        if not github_client:
             return {
                 "status": "error",
                 "error": "GitHub MCP client not available",
-                "suggestion": "Ensure GitHub MCP server is running and configured"
+                "suggestion": "Set GITHUB_PERSONAL_ACCESS_TOKEN and make sure the GitHub MCP server is installed",
             }
-        
-        # Note: Full PR monitoring would require additional MCP server capabilities
-        # For now, return success with instructions
+
+        with github_client:
+            result = _call_github(github_client, "list_pull_requests", {
+                "owner": owner, "repo": repo, "state": status, "perPage": 30,
+            })
+        if result["status"] != "success":
+            return {"status": "error", "error": f"Could not list pull requests: {result.get('error')}", "repository": repository}
+
+        data = result.get("data")
+        items = data if isinstance(data, list) else data.get("items", []) if isinstance(data, dict) else []
+        pull_requests = [
+            {
+                "number": item.get("number"),
+                "title": item.get("title"),
+                "state": item.get("state"),
+                "draft": item.get("draft"),
+                "author": (item.get("user") or {}).get("login"),
+                "url": item.get("html_url"),
+                "created_at": item.get("created_at"),
+            }
+            for item in items if isinstance(item, dict)
+        ]
         return {
             "status": "success",
             "repository": repository,
             "status_filter": status,
-            "pull_requests": [],
-            "message": "PR monitoring requires additional MCP server capabilities",
-            "next_steps": [
-                "1. Use GitHub API to list pull requests",
-                f"2. Filter by status: '{status}'",
-                "3. Look for PRs with infrastructure-related labels",
-                "4. Return monitoring data and status"
-            ],
-            "data_source": "GitHub MCP Server"
+            "total_pull_requests": len(pull_requests),
+            "pull_requests": pull_requests,
+            "data_source": "GitHub MCP Server",
         }
-        
+
     except Exception as e:
         return {
             "status": "error",

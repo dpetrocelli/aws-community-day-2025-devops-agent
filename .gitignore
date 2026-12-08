@@ -228,3 +228,14 @@ reports/**/*.pdf
 # Local session data - contains conversation history and private data
 .sessions/
 *.session
+
+# Terraform working files (the demo project keeps only main.tf, the lock file and plan-detailed.json)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+plan.out
+
+# CDK output: only the synthesized template of the demo app is versioned
+examples/cdk-demo/cdk.out/*
+!examples/cdk-demo/cdk.out/*.template.json

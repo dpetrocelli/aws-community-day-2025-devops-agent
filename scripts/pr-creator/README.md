@@ -59,7 +59,7 @@ TEMPLATE_PATH=.github/PULL_REQUEST_TEMPLATE/feature.md ./scripts/pr-creator/crea
 USE_AI=false ./scripts/pr-creator/create.sh
 
 # Modelo de IA personalizado
-AI_MODEL="anthropic.claude-3-haiku-20240307-v1:0" ./scripts/pr-creator/create.sh
+AI_MODEL="us.anthropic.claude-haiku-4-5-20251001-v1:0" ./scripts/pr-creator/create.sh
 
 # Tokens máximos para respuesta de IA
 AI_MAX_TOKENS=500 ./scripts/pr-creator/create.sh
@@ -71,7 +71,7 @@ BASE_BRANCH=main \
 PR_TITLE="Integración con Bedrock para PRs inteligentes" \
 TEMPLATE_PATH=.github/PULL_REQUEST_TEMPLATE/feature.md \
 USE_AI=true \
-AI_MODEL="anthropic.claude-3-sonnet-20240229-v1:0" \
+AI_MODEL="us.anthropic.claude-sonnet-4-6" \
 AI_MAX_TOKENS=1000 \
 ./scripts/pr-creator/create.sh
 ```
@@ -84,13 +84,13 @@ AI_MAX_TOKENS=1000 \
 | `PR_TITLE` | Último commit | Título del PR |
 | `TEMPLATE_PATH` | `.github/PULL_REQUEST_TEMPLATE.md` | Path al template |
 | `USE_AI` | `true` | Habilitar/deshabilitar generación IA |
-| `AI_MODEL` | `anthropic.claude-3-sonnet-20240229-v1:0` | Modelo de Bedrock |
+| `AI_MODEL` | `us.anthropic.claude-sonnet-4-6` | Modelo de Bedrock |
 | `AI_MAX_TOKENS` | `1000` | Tokens máximos para respuesta |
 
 ## 🧠 Modelos de IA Disponibles
 
-- `anthropic.claude-3-sonnet-20240229-v1:0` (Recomendado - Balance entre calidad y velocidad)
-- `anthropic.claude-3-haiku-20240307-v1:0` (Más rápido, menos detallado)
+- `us.anthropic.claude-sonnet-4-6` (Recomendado - Balance entre calidad y velocidad)
+- `us.anthropic.claude-haiku-4-5-20251001-v1:0` (Más rápido, menos detallado)
 - `anthropic.claude-3-opus-20240229-v1:0` (Más detallado, más lento)
 
 ## 📝 Templates de PR

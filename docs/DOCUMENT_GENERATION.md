@@ -266,7 +266,7 @@ python test_document_generation.py
 python docs/demos/demo_enhanced_reports.py
 
 # Test with agent
-make example-report
+make example TYPE=report
 ```
 
 ## 📝 Best Practices

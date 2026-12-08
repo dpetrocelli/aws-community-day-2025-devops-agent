@@ -23,45 +23,42 @@ This document outlines the comprehensive safety measures implemented in the AWS 
 
 ## 🛡️ Safety Implementation
 
-### Function-Level Protection
-
-All dangerous functions now include:
-
-```python
-@tool
-def dangerous_function(param1: str, user_consent: bool = False) -> Dict[str, Any]:
-    """
-    ⚠️  CRITICAL: This function requires explicit user consent!
-    ⚠️  NEVER call this function without user_consent=True
-    """
-    # CRITICAL SAFETY CHECK
-    if not user_consent:
-        return {
-            "status": "error",
-            "error": "CRITICAL: User consent required!",
-            "safety_message": "This function requires explicit user approval.",
-            "recommendation": "Ask the user for explicit approval."
-        }
-    # ... function logic
-```
-
 ### Message-Level Protection
 
-The agent now checks all incoming messages for dangerous patterns:
+Before a message reaches the model, the agent looks for requests that write to GitHub
+or change infrastructure. The patterns are matched as whole words (see
+`DANGEROUS_PATTERNS` in `src/aws_devops_agent/main.py`): pull request, PR, push,
+commit, merge, deploy, `terraform apply`, modify, and "update/change the
+infrastructure, repository, code, stack or resources".
 
-```python
-dangerous_patterns = [
-    "create pull request",
-    "create pr", 
-    "push to",
-    "commit changes",
-    "modify infrastructure",
-    "deploy",
-    "update",
-    "change",
-    "alter"
-]
-```
+A message that matches is not sent to the model until the user confirms:
+
+| Mode | How to confirm |
+|---|---|
+| Interactive (`make run`) | The agent asks; type `yes` |
+| Single query (`make query`) | Add `AGENT_CONFIRM=yes` (or `--yes` when calling `main.py` directly) |
+
+Without confirmation the answer is `SAFETY CHECK FAILED` and nothing else happens.
+
+### Tool-Level Protection
+
+The message check alone would not stop the model from deciding, on its own, to open a
+pull request while answering a read-only question (it happened while building this
+project). So the CLI also sets a consent flag for every message: the GitHub write tools
+(`create_optimization_pull_request`, `update_iac_via_github`) answer
+`"status": "consent_required"` and do nothing unless the current message was a write
+request that the user confirmed.
+
+When the tools are used as a library or behind an API there is no CLI to ask, and the
+flag is not managed: the caller is responsible for consent
+(`set_github_write_consent(False)` forbids writes).
+
+### Dry Run for GitHub Writes
+
+`create_optimization_pull_request` and `update_iac_via_github` only write to GitHub
+when a token is configured and `GITHUB_DRY_RUN` is not set. Otherwise they return
+`"status": "dry_run"` with the branch, file and pull request they would have created.
+`update_iac_via_github` never commits to `main`/`master`: it always creates a branch.
 
 ### System Prompt Protection
 
@@ -141,23 +138,26 @@ User: "Check security compliance for my EC2 instances"
 Agent: [Proceeds safely - read-only operation]
 ```
 
-### ⚠️ Dangerous Usage (Blocked)
+### ⚠️ Write Request Without Confirmation (Blocked)
 ```
-User: "Create a pull request with cost optimizations"
-Agent: 🔒 SAFETY CHECK FAILED
-       ⚠️ DANGER: Message contains 'create pull request' which requires explicit user consent!
-       Please explicitly confirm this action if you want to proceed.
-
-User: "Deploy my infrastructure changes"
-Agent: 🔒 SAFETY CHECK FAILED
-       ⚠️ DANGER: Message contains 'deploy' which requires explicit user consent!
-       Please explicitly confirm this action if you want to proceed.
+$ make query QUERY="Create a pull request with cost optimizations"
+🔒 SAFETY CHECK FAILED
+⚠️  DANGER: Message contains 'pull request' which requires explicit user consent!
 ```
 
-### ✅ Safe Usage with Consent
+### ✅ Write Request With Confirmation
 ```
-User: "I want to create a pull request with cost optimizations - I explicitly approve this action"
-Agent: [Proceeds with user_consent=True]
+$ make query QUERY="Create a pull request in my-org/infra with cost optimizations" AGENT_CONFIRM=yes
+
+# Interactive mode asks instead:
+👤 AWS DevOps> Create a pull request in my-org/infra with cost optimizations
+🔒 ⚠️  DANGER: Message contains 'pull request' which requires explicit user consent!
+   Type 'yes' to confirm, anything else to cancel: yes
+```
+
+### 🧪 Rehearsal (Dry Run)
+```
+$ make example TYPE=pr     # sets GITHUB_DRY_RUN=true: nothing is sent to GitHub
 ```
 
 ## 🛠️ Development Guidelines

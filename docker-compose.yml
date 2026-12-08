@@ -1,0 +1,38 @@
+# Local AWS emulator for trying the agent without an AWS account.
+#
+#   make local-up      # start the emulator (moto by default) on http://localhost:4566
+#   make local-seed    # create demo resources
+#   make local-demo    # ask the agent about them using a local Ollama model
+#   make local-down    # stop and remove everything
+#
+# moto is the default because it answers the widest set of services the agent uses
+# (EC2/EBS, S3, CloudWatch, Security Hub, Inspector, Config, Trusted Advisor checks,
+# Organizations, STS). Floci and MiniStack are available as alternatives:
+#   make local-up EMULATOR=floci      /      make local-up EMULATOR=ministack
+# All three are free, open source and need no account or token. State is in memory.
+
+name: devops-agent-local
+
+services:
+  moto:
+    profiles: ["moto"]
+    image: motoserver/moto:5.2.6
+    ports:
+      - "${LOCAL_AWS_PORT:-4566}:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/moto-api/', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  floci:
+    profiles: ["floci"]
+    image: floci/floci:2.6.0
+    ports:
+      - "${LOCAL_AWS_PORT:-4566}:4566"
+
+  ministack:
+    profiles: ["ministack"]
+    image: ministackorg/ministack:1.5.47
+    ports:
+      - "${LOCAL_AWS_PORT:-4566}:4566"

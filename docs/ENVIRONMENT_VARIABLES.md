@@ -62,12 +62,12 @@ export BEDROCK_REGION=us-east-1
 ### Agent Configuration
 ```bash
 # Model ID (required)
-export BEDROCK_MODEL_ID=claude-3.5-sonnet
+export BEDROCK_MODEL_ID=claude-sonnet-5.5
 # or use specific model ID
-export BEDROCK_MODEL_ID=us.anthropic.claude-3-5-sonnet-20241022-v2:0
+export BEDROCK_MODEL_ID=us.anthropic.claude-sonnet-5-5
 
 # Alternative: Use STRANDS_MODEL (fallback)
-export STRANDS_MODEL=claude-3.5-sonnet
+export STRANDS_MODEL=claude-sonnet-5.5
 ```
 
 ### Server Configuration
@@ -95,8 +95,19 @@ export DEBUG_MODE=true
 
 ### Multi-Account Configuration
 ```bash
-# Cross-Account Roles (optional)
-export CROSS_ACCOUNT_ROLES=account1:role1,account2:role2
+# Cross-Account Roles (optional): account ID and the role to assume in it (name or ARN).
+# The multi-account tools reach other accounts only through these roles.
+export CROSS_ACCOUNT_ROLES=111111111111:DevOpsAgentReadOnly,222222222222:arn:aws:iam::222222222222:role/Audit
+
+# Or one role name that exists in every account (optional), used when an account
+# has no entry in CROSS_ACCOUNT_ROLES
+export CROSS_ACCOUNT_ROLE_NAME=DevOpsAgentReadOnly
+
+# Allow execute_cross_account_operation to really apply write operations such as
+# tag_resources (optional, default off: writes are a dry run). The caller must also
+# pass "dry_run": false. Needs tag:TagResources (and the tagging permission of each
+# service) in the assumed role.
+export ALLOW_CROSS_ACCOUNT_WRITES=true
 
 # AWS Account Configuration (optional - will be detected interactively if not set)
 export AWS_ACCOUNT_ID=123456789012
@@ -123,6 +134,18 @@ export GITHUB_ORG=your-organization
 
 # GitHub Default Repository (optional)
 export GITHUB_DEFAULT_REPO=your-org/your-repo
+
+# Preview pull requests instead of creating them (optional). Without a token the
+# agent is always in dry run.
+export GITHUB_DRY_RUN=true
+
+# Command that starts the GitHub MCP server (optional). Default: the binary built by
+# `make mcp-install`, or the official Docker image ghcr.io/github/github-mcp-server
+export GITHUB_MCP_COMMAND="/path/to/github-mcp-server stdio"
+
+# Confirm a write request (pull request, push, deploy) for a single query (optional).
+# Same as passing --yes to main.py. Interactive mode asks instead.
+export AGENT_CONFIRM=yes
 ```
 
 **GitHub Token Setup:**
@@ -141,7 +164,7 @@ export GITHUB_DEFAULT_REPO=your-org/your-repo
 # .env.development
 AWS_REGION=us-east-1
 AWS_PROFILE=dev
-BEDROCK_MODEL_ID=claude-3.5-sonnet
+BEDROCK_MODEL_ID=claude-sonnet-5.5
 PORT=8080
 HOST=localhost
 DEBUG_MODE=true
@@ -155,7 +178,7 @@ GITHUB_ORG=dev-organization
 # .env.staging
 AWS_REGION=us-east-1
 AWS_PROFILE=staging
-BEDROCK_MODEL_ID=claude-3.5-sonnet
+BEDROCK_MODEL_ID=claude-sonnet-5.5
 PORT=8080
 HOST=0.0.0.0
 DEBUG_MODE=false
@@ -169,7 +192,7 @@ GITHUB_ORG=staging-organization
 # .env.production
 AWS_REGION=us-east-1
 AWS_PROFILE=production
-BEDROCK_MODEL_ID=claude-3.5-sonnet
+BEDROCK_MODEL_ID=claude-sonnet-5.5
 PORT=8080
 HOST=0.0.0.0
 DEBUG_MODE=false
@@ -185,15 +208,15 @@ GITHUB_DEFAULT_REPO=prod-org/infrastructure
 The agent supports both model names and full model IDs:
 
 ### Supported Model Names
-- `claude-4` → `us.anthropic.claude-sonnet-4-20250514-v1:0`
-- `claude-3.5-sonnet` → `us.anthropic.claude-3-5-sonnet-20241022-v2:0`
+- `claude-sonnet-4.6` → `us.anthropic.claude-sonnet-4-6`
+- `claude-sonnet-5.5` → `us.anthropic.claude-sonnet-5-5`
 - `nova-micro` → `us.amazon.nova-micro-v1:0`
 - `nova-lite` → `us.amazon.nova-lite-v1:0`
 
 ### Using Full Model IDs
 ```bash
 # Use full model ID directly
-export BEDROCK_MODEL_ID=us.anthropic.claude-3-5-sonnet-20241022-v2:0
+export BEDROCK_MODEL_ID=us.anthropic.claude-sonnet-5-5
 ```
 
 ## Docker Environment Variables
@@ -203,7 +226,7 @@ When running in Docker, you can pass environment variables:
 ```bash
 # Run with environment variables
 docker run -e AWS_REGION=us-east-1 \
-           -e BEDROCK_MODEL_ID=claude-3.5-sonnet \
+           -e BEDROCK_MODEL_ID=claude-sonnet-5.5 \
            -e PORT=8080 \
            -e DEBUG_MODE=false \
            aws-devops-agent
@@ -224,7 +247,7 @@ metadata:
   name: aws-devops-agent-config
 data:
   AWS_REGION: "us-east-1"
-  BEDROCK_MODEL_ID: "claude-3.5-sonnet"
+  BEDROCK_MODEL_ID: "claude-sonnet-5.5"
   PORT: "8080"
   HOST: "0.0.0.0"
   DEBUG_MODE: "false"
@@ -267,7 +290,7 @@ else:
 # Create .env file
 cat > .env << EOF
 AWS_REGION=us-east-1
-BEDROCK_MODEL_ID=claude-3.5-sonnet
+BEDROCK_MODEL_ID=claude-sonnet-5.5
 PORT=8080
 DEBUG_MODE=true
 EOF
@@ -320,9 +343,9 @@ export AWS_SECRET_ACCESS_KEY=your_secret
 ```bash
 # Error: Invalid model ID
 # Solution: Use supported model name or full ID
-export BEDROCK_MODEL_ID=claude-3.5-sonnet
+export BEDROCK_MODEL_ID=claude-sonnet-5.5
 # or
-export BEDROCK_MODEL_ID=us.anthropic.claude-3-5-sonnet-20241022-v2:0
+export BEDROCK_MODEL_ID=us.anthropic.claude-sonnet-5-5
 ```
 
 #### 3. Port Already in Use
@@ -379,7 +402,7 @@ export CROSS_ACCOUNT_ROLES=account1:role1,account2:role2
 ```bash
 # Minimum required for basic operation
 export AWS_REGION=us-east-1
-export BEDROCK_MODEL_ID=claude-3.5-sonnet
+export BEDROCK_MODEL_ID=claude-sonnet-5.5
 ```
 
 ### Full Configuration
@@ -388,7 +411,7 @@ export BEDROCK_MODEL_ID=claude-3.5-sonnet
 export AWS_REGION=us-east-1
 export AWS_PROFILE=production
 export BEDROCK_REGION=us-east-1
-export BEDROCK_MODEL_ID=claude-3.5-sonnet
+export BEDROCK_MODEL_ID=claude-sonnet-5.5
 export PORT=8080
 export HOST=0.0.0.0
 export DEBUG_MODE=false

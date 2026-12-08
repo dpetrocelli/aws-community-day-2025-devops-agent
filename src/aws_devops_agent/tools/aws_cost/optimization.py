@@ -24,6 +24,13 @@ except ImportError:
     mcp_client = None
 
 
+_NO_MCP_TOOL = (
+    "The Cost Explorer MCP server is unavailable or does not expose a matching tool "
+    "(awslabs.cost-explorer-mcp-server was superseded by awslabs.billing-cost-management-mcp-server). "
+    "Check MCP_COST_EXPLORER_SERVER / MCP_STARTUP_TIMEOUT and AWS credentials."
+)
+
+
 @tool
 def analyze_usage_based_optimization(
     time_period_days: int = 30,
@@ -72,15 +79,26 @@ def analyze_usage_based_optimization(
                 }
             }
         
-        # Call AWS Cost Explorer using official MCP client
-        import asyncio
-        response = asyncio.run(mcp_client.get_cost_and_usage(
+        if mcp_client is None:
+            return {
+                "status": "error",
+                "error": "MCP client not available",
+                "suggestion": "Install the MCP dependencies: pip install mcp strands-agents"
+            }
+
+        cost_filter = None
+        if account_id:
+            cost_filter = {'Dimensions': {'Key': 'LINKED_ACCOUNT', 'Values': [account_id]}}
+
+        # Call AWS Cost Explorer through the MCP client (falls back to boto3)
+        response = mcp_client.get_cost_and_usage(
             start_date.strftime('%Y-%m-%d'),
             end_date.strftime('%Y-%m-%d'),
             granularity,
             group_by,
-            ['BlendedCost', 'UsageQuantity']
-        ))
+            ['BlendedCost', 'UsageQuantity'],
+            filter=cost_filter
+        )
         
         if response.get('status') == 'success':
             # Process the MCP response
@@ -91,7 +109,7 @@ def analyze_usage_based_optimization(
             
             return {
                 "status": "success",
-                "data_source": "AWS Cost Explorer API via Official MCP Client (Real Data)",
+                "data_source": response.get('source', 'AWS Cost Explorer'),
                 "time_period": f"{time_period_days} days",
                 "start_date": start_date.strftime('%Y-%m-%d'),
                 "end_date": end_date.strftime('%Y-%m-%d'),
@@ -103,15 +121,15 @@ def analyze_usage_based_optimization(
         else:
             return {
                 "status": "error",
-                "error": f"Official MCP Cost Explorer call failed: {response.get('error', 'Unknown error')}",
-                "suggestion": "Ensure AWS credentials are configured and MCP Python SDK is installed"
+                "error": f"Cost Explorer call failed: {response.get('error', 'Unknown error')}",
+                "suggestion": response.get('suggestion', "Ensure AWS credentials are configured and Cost Explorer is enabled")
             }
         
     except Exception as e:
         return {
             "status": "error",
             "error": f"Failed to retrieve Cost Explorer data via MCP: {str(e)}",
-            "suggestion": "Check AWS Cost Explorer MCP Server installation: uvx awslabs.cost-explorer-mcp-server@latest"
+            "suggestion": "Check AWS Cost Explorer MCP Server installation: uvx awslabs.billing-cost-management-mcp-server@latest"
         }
 
 
@@ -378,13 +396,15 @@ def get_cost_forecast_mcp(
         }
         
         # Call AWS Cost Explorer using official MCP client for forecasting
-        import asyncio
-        response = asyncio.run(mcp_client.get_cost_forecast(
+        if mcp_client is None:
+            return {"status": "error", "error": "MCP client not available"}
+        response = mcp_client.get_cost_forecast(
             start_date.strftime('%Y-%m-%d'),
             end_date.strftime('%Y-%m-%d'),
             'BLENDED_COST',
-            granularity
-        ))
+            granularity,
+            prediction_interval_level=int(confidence_level)
+        )
         
         if response.get('status') == 'success':
             forecast_data = response.get('data', {})
@@ -411,7 +431,7 @@ def get_cost_forecast_mcp(
         return {
             "status": "error",
             "error": f"Cost forecast via MCP failed: {str(e)}",
-            "suggestion": "Check AWS Cost Explorer MCP Server: uvx awslabs.cost-explorer-mcp-server@latest"
+            "suggestion": "Check AWS Cost Explorer MCP Server: uvx awslabs.billing-cost-management-mcp-server@latest"
         }
 
 
@@ -438,39 +458,57 @@ def compare_cost_periods_mcp(
         period1_start = end_date - timedelta(days=period1_days)
         period2_start = period1_start - timedelta(days=period2_days)
         
-        # Build MCP comparison request
-        mcp_params = {
-            'time_period_1': {
-                'start': period1_start.strftime('%Y-%m-%d'),
-                'end': end_date.strftime('%Y-%m-%d')
-            },
-            'time_period_2': {
-                'start': period2_start.strftime('%Y-%m-%d'), 
-                'end': period1_start.strftime('%Y-%m-%d')
-            },
-            'granularity': 'MONTHLY',
-            'metrics': ['BlendedCost']
-        }
-        
-        # Add service filter if provided
+        # The cost-comparison MCP tool only compares two whole calendar months, so
+        # arbitrary day windows are compared with two GetCostAndUsage queries.
+        if mcp_client is None:
+            return {"status": "error", "error": "MCP client not available"}
+
+        cost_filter = None
         if service_filter:
-            mcp_params['filter'] = {
-                'dimensions': {
-                    'key': 'SERVICE',
-                    'values': service_filter
-                }
+            cost_filter = {'Dimensions': {'Key': 'SERVICE', 'Values': service_filter}}
+
+        def _period_costs(start, end):
+            result = mcp_client.get_cost_and_usage(
+                start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'),
+                'DAILY', ['SERVICE'], ['BlendedCost'], filter=cost_filter
+            )
+            if result.get('status') != 'success':
+                return result, {}
+            return result, _process_mcp_cost_data(result.get('data', {}), 1).get('service_breakdown', {})
+
+        current_response, current_costs = _period_costs(period1_start, end_date)
+        previous_response, previous_costs = _period_costs(period2_start, period1_start)
+        failed = next((r for r in (current_response, previous_response) if r.get('status') != 'success'), None)
+        if failed:
+            response = failed
+        else:
+            response = {
+                'status': 'success',
+                'data': {
+                    'cost_drivers': [
+                        {
+                            'service': service,
+                            'period1_cost': round(current_costs.get(service, 0.0), 2),
+                            'period2_cost': round(previous_costs.get(service, 0.0), 2),
+                            'difference': round(current_costs.get(service, 0.0) - previous_costs.get(service, 0.0), 2),
+                        }
+                        for service in sorted(
+                            set(current_costs) | set(previous_costs),
+                            key=lambda name: abs(current_costs.get(name, 0.0) - previous_costs.get(name, 0.0)),
+                            reverse=True
+                        )
+                    ],
+                    'period1_total': sum(current_costs.values()),
+                    'period2_total': sum(previous_costs.values()),
+                },
             }
-        
-        # Call AWS Cost Explorer MCP Server for comparison
-        import asyncio
-        response = asyncio.run(mcp_client.call_mcp_tool('get_cost_and_usage_comparisons', mcp_params))
-        
+
         if response.get('status') == 'success':
             comparison_data = response.get('data', {})
             
             return {
                 "status": "success",
-                "data_source": "AWS Cost Explorer Comparison API via MCP Server",
+                "data_source": "AWS Cost Explorer (two GetCostAndUsage periods)",
                 "period1": f"Recent {period1_days} days",
                 "period2": f"Previous {period2_days} days",
                 "comparison_analysis": _process_cost_comparison(comparison_data),
@@ -694,28 +732,9 @@ def _extract_forecast_total(forecast_data: Dict[str, Any]) -> Dict[str, float]:
 def _process_cost_comparison(comparison_data: Dict[str, Any]) -> Dict[str, Any]:
     """Process cost comparison data from MCP response"""
     try:
-        # Extract comparison metrics from MCP response
-        period1_total = 0.0
-        period2_total = 0.0
-        
-        # Process comparison results
-        results = comparison_data.get('ResultsByTime', [])
-        if len(results) >= 2:
-            for result in results:
-                groups = result.get('Groups', [])
-                for group in groups:
-                    metrics = group.get('Metrics', {})
-                    blended_cost = metrics.get('BlendedCost', {})
-                    cost = float(blended_cost.get('Amount', '0'))
-                    
-                    # Determine which period this belongs to
-                    time_period = result.get('TimePeriod', {})
-                    if 'Start' in time_period:
-                        # Logic to determine period based on dates would go here
-                        period1_total += cost
-                    else:
-                        period2_total += cost
-        
+        period1_total = float(comparison_data.get('period1_total', 0.0))
+        period2_total = float(comparison_data.get('period2_total', 0.0))
+
         # Calculate comparison metrics
         cost_difference = period1_total - period2_total
         percentage_change = ((cost_difference / period2_total) * 100) if period2_total > 0 else 0
@@ -762,6 +781,7 @@ def get_underutilized_resources(
         underutilized_resources = []
         total_potential_savings = 0.0
         
+        result = None  # stays None when the MCP server or the tool is unavailable
         if mcp_client:
             # Use real MCP client for CloudWatch metrics
             cost_client = mcp_client.get_cost_explorer_client()
@@ -820,7 +840,7 @@ def get_underutilized_resources(
                         "confidence": "high" if avg_utilization < 10 else "medium"
                     })
             else:
-                return {"status": "error", "error": result.get("error", "Utilization query failed") if result else "No result from cost client"}
+                return {"status": "error", "error": result.get("error", "Utilization query failed") if result else _NO_MCP_TOOL}
         else:
             # Fallback mock data for testing
             underutilized_resources = _get_mock_underutilized_resources()
@@ -894,46 +914,29 @@ def calculate_wasted_spend(
                     "priority": "high"
                 }
         
-        # Analyze overprovisioned resources  
-        if "overprovisioned" in waste_categories:
-            overprov_spend = _calculate_overprovisioned_waste(time_period_days)
-            total_wasted_spend += overprov_spend
-            
-            waste_analysis["overprovisioned"] = {
-                "category": "Overprovisioned Resources",
-                "monthly_waste": round(overprov_spend, 2),
-                "annual_waste": round(overprov_spend * 12, 2),
-                "resource_count": 5,  # Mock data
-                "description": "Resources that could be right-sized",
-                "priority": "medium"
-            }
+        # Overprovisioned resources and unused services need utilization and usage history
+        # that this tool does not collect; they are reported as not measured, never estimated.
+        not_measured = [
+            category for category in ("overprovisioned", "unused_services") if category in waste_categories
+        ]
         
-        # Analyze unused services
-        if "unused_services" in waste_categories:
-            unused_spend = _calculate_unused_services_waste(time_period_days)
-            total_wasted_spend += unused_spend
-            
-            waste_analysis["unused_services"] = {
-                "category": "Unused Services",
-                "monthly_waste": round(unused_spend, 2),
-                "annual_waste": round(unused_spend * 12, 2),
-                "resource_count": 3,  # Mock data
-                "description": "Services with no or minimal usage",
-                "priority": "high"
-            }
-        
-        # Analyze unattached volumes
+        # Analyze unattached volumes (read live from EC2)
         if "unattached_volumes" in waste_categories:
-            volume_spend = _calculate_unattached_volume_waste(time_period_days)
+            from .resources import _find_unused_ebs_volumes
+            region = os.getenv("AWS_DEFAULT_REGION") or os.getenv("AWS_REGION") or "us-east-1"
+            volumes = _find_unused_ebs_volumes(region)
+            volume_spend = sum(volume.get("estimated_monthly_cost", 0) for volume in volumes)
             total_wasted_spend += volume_spend
             
             waste_analysis["unattached_volumes"] = {
                 "category": "Unattached EBS Volumes",
                 "monthly_waste": round(volume_spend, 2),
                 "annual_waste": round(volume_spend * 12, 2),
-                "resource_count": 8,  # Mock data
+                "resource_count": len(volumes),
+                "volume_ids": [volume.get("volume_id") for volume in volumes][:20],
+                "region": region,
                 "description": "EBS volumes not attached to any instance",
-                "priority": "high"
+                "priority": "high" if volumes else "low"
             }
         
         # Generate recommendations
@@ -942,18 +945,19 @@ def calculate_wasted_spend(
         return {
             "status": "success",
             "analysis_period_days": time_period_days,
-            "categories_analyzed": waste_categories,
+            "categories_analyzed": [category for category in waste_categories if category in waste_analysis],
+            "categories_not_measured": not_measured,
             "waste_analysis": waste_analysis,
             "total_monthly_waste": round(total_wasted_spend, 2),
             "total_annual_waste": round(total_wasted_spend * 12, 2),
             "waste_reduction_potential": round(total_wasted_spend * 0.8, 2),  # 80% of waste is typically recoverable
             "recommendations": recommendations,
             "analysis_timestamp": datetime.now().isoformat(),
-            "data_source": "AWS Cost Explorer + CloudWatch via MCP",
+            "data_source": "AWS APIs (EC2 volumes live; idle resources from Cost Explorer rightsizing when available)",
             "priority_actions": [
-                action for category in waste_analysis.values() 
-                if category.get("priority") == "high"
-            ][:3]  # Top 3 high-priority actions
+                name for name, category in waste_analysis.items()
+                if isinstance(category, dict) and category.get("priority") == "high"
+            ][:3]  # Top 3 high-priority categories
         }
         
     except Exception as e:

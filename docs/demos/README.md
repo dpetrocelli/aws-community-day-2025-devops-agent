@@ -2,6 +2,14 @@
 
 This folder contains demonstration scripts that showcase the various capabilities of the AWS DevOps Agent.
 
+> These scripts call the agent's tools directly, without a model. To reproduce the
+> demos from the talk through the agent, see
+> ["What the talk showed → how to reproduce it"](../../README.md#-what-the-talk-showed--how-to-reproduce-it)
+> in the main README. The CDK and Terraform scripts use the projects in
+> [`examples/`](../../examples/). All of them also run against the local emulator
+> (`make local-up && make local-seed`, then set `AWS_ENDPOINT_URL=http://localhost:4566`
+> and dummy credentials).
+
 ## 📁 Available Demos
 
 ### 1. `demo_cdk_analysis.py`
@@ -10,7 +18,7 @@ This folder contains demonstration scripts that showcase the various capabilitie
 Demonstrates the CDK analysis capabilities of the AWS DevOps Agent:
 - ✅ **CDK Project Synthesis**: Synthesizes CDK projects to CloudFormation
 - ✅ **Project Analysis**: Analyzes CDK project structure and configuration
-- ✅ **Real AWS Pricing**: Uses live AWS pricing data via MCP servers
+- ✅ **Cost estimates**: Estimates the monthly cost of the synthesized resources
 - ✅ **Optimization Recommendations**: Provides cost and security optimization suggestions
 - ✅ **Comprehensive Reporting**: Generates detailed analysis reports
 
@@ -54,9 +62,9 @@ python docs/demos/demo_aws_security_analysis.py
 
 Complete Terraform project analysis with real AWS integration:
 - ✅ **Terraform Plan Analysis**: Real plan parsing and resource extraction
-- ✅ **Real AWS Pricing**: Live pricing data via MCP servers
-- ✅ **Security Analysis**: Real AWS security APIs integration
-- ✅ **Best Practices**: Real validation using AWS services
+- ✅ **Cost estimates**: Static us-east-1 on-demand price table
+- ✅ **Security Analysis**: Static checks on the planned resources (network exposure, encryption, backups)
+- ✅ **Best Practices**: Static validation of the configuration
 - ✅ **Cost Optimization**: Detailed cost analysis and recommendations
 
 **Usage:**

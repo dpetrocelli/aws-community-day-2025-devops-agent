@@ -5,6 +5,7 @@ CDK project analysis, synthesis, and optimization recommendations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from typing import Dict, List, Any, Optional
@@ -93,57 +94,60 @@ def synthesize_cdk_project(project_path: str, context: Dict[str, str] = None) ->
     try:
         if not os.path.exists(project_path):
             return {"status": "error", "error": f"Project path not found: {project_path}"}
-        
-        # Change to project directory
-        original_cwd = os.getcwd()
-        os.chdir(project_path)
-        
-        try:
-            # Prepare CDK synth command
+
+        cdk_out_path = os.path.join(project_path, "cdk.out")
+        synthesis_logs = ""
+        synthesis_source = "cdk synth"
+
+        if shutil.which("cdk") is None:
+            # No CDK CLI: fall back to templates synthesized earlier, if any
+            if not list(Path(cdk_out_path).glob("*.template.json")):
+                return {
+                    "status": "error",
+                    "error": "The AWS CDK CLI ('cdk') is not installed and the project has no synthesized cdk.out",
+                    "suggestion": "Install it with 'npm install -g aws-cdk' and run 'cdk synth', then try again",
+                }
+            synthesis_source = "existing cdk.out (CDK CLI not installed, synthesis skipped)"
+        else:
             cmd = ["cdk", "synth", "--quiet", "--output", "cdk.out"]
-            
-            # Add context variables if provided
             if context:
                 for key, value in context.items():
                     cmd.extend(["--context", f"{key}={value}"])
-            
-            # Run CDK synth
+
             result = subprocess.run(
                 cmd,
+                cwd=project_path,
                 capture_output=True,
                 text=True,
                 timeout=300  # 5 minute timeout
             )
-            
+
             if result.returncode != 0:
                 return {
-                    "status": "error", 
+                    "status": "error",
                     "error": f"CDK synthesis failed: {result.stderr}",
                     "stdout": result.stdout
                 }
-            
-            # Analyze generated templates
-            cdk_out_path = os.path.join(project_path, "cdk.out")
-            synthesis_results = {
-                "status": "success",
-                "project_path": project_path,
-                "synthesis_timestamp": datetime.now().isoformat(),
-                "cdk_output_path": cdk_out_path,
-                "generated_templates": [],
-                "stack_summary": {},
-                "synthesis_logs": result.stdout
-            }
-            
-            if os.path.exists(cdk_out_path):
-                templates = _analyze_synthesized_templates(cdk_out_path)
-                synthesis_results["generated_templates"] = templates
-                synthesis_results["stack_summary"] = _generate_stack_summary(templates)
-            
-            return synthesis_results
-            
-        finally:
-            os.chdir(original_cwd)
-            
+            synthesis_logs = result.stdout
+
+        synthesis_results = {
+            "status": "success",
+            "project_path": project_path,
+            "synthesis_timestamp": datetime.now().isoformat(),
+            "synthesis_source": synthesis_source,
+            "cdk_output_path": cdk_out_path,
+            "generated_templates": [],
+            "stack_summary": {},
+            "synthesis_logs": synthesis_logs
+        }
+
+        if os.path.exists(cdk_out_path):
+            templates = _analyze_synthesized_templates(cdk_out_path)
+            synthesis_results["generated_templates"] = templates
+            synthesis_results["stack_summary"] = _generate_stack_summary(templates)
+
+        return synthesis_results
+
     except subprocess.TimeoutExpired:
         return {"status": "error", "error": "CDK synthesis timed out after 5 minutes"}
     except Exception as e:
@@ -741,27 +745,8 @@ def _generate_cdk_recommendations(templates_analyzed: List[Dict[str, Any]]) -> L
 
 
 def _identify_cost_optimization_opportunities(resource_costs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Identify cost optimization opportunities using real pricing data"""
-    opportunities = []
-    
-    try:
-        # Import AWS pricing tools for optimization analysis
-        from ..aws_pricing.optimization import analyze_price_optimization_opportunities
-        
-        # Analyze optimization opportunities using real pricing data
-        optimization_result = analyze_price_optimization_opportunities(
-            resources=resource_costs
-        )
-        
-        if optimization_result.get("status") == "success":
-            return optimization_result.get("opportunities", [])
-        else:
-            # Fallback to basic analysis if optimization API fails
-            return _get_fallback_optimization_opportunities(resource_costs)
-            
-    except Exception as e:
-        print(f"Warning: Could not get real optimization data: {e}")
-        return _get_fallback_optimization_opportunities(resource_costs)
+    """Identify cost optimization opportunities from the estimated cost of each resource"""
+    return _get_fallback_optimization_opportunities(resource_costs)
 
 
 def _get_fallback_optimization_opportunities(resource_costs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

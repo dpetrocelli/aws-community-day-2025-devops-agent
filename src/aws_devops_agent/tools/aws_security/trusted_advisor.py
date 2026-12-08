@@ -63,13 +63,18 @@ def get_trusted_advisor_checks(
         # Get check results
         check_ids = [check['id'] for check in checks]
         
+        sample_result = {}
+        result_error = None
         if check_ids:
-            results_response = support.describe_trusted_advisor_check_result(
-                checkId=check_ids[0]  # Get first check result as example
-            )
-            sample_result = results_response.get('result', {})
-        else:
-            sample_result = {}
+            try:
+                results_response = support.describe_trusted_advisor_check_result(
+                    checkId=check_ids[0]  # Get first check result as example
+                )
+                sample_result = results_response.get('result', {})
+            except Exception as e:
+                # The catalogue of checks is still useful when results cannot be read
+                # (no Business/Enterprise support plan, or a local emulator)
+                result_error = (str(e).strip().splitlines() or [type(e).__name__])[0][:200]
         
         # Analyze checks
         analysis = _analyze_trusted_advisor_checks(checks, sample_result)
@@ -78,6 +83,7 @@ def get_trusted_advisor_checks(
             "status": "success",
             "data_source": "AWS Trusted Advisor (Real-time)",
             "total_checks": len(checks),
+            **({"check_results_unavailable": result_error} if result_error else {}),
             "analysis": analysis,
             "checks": checks[:10],  # Include first 10 checks for reference
             "last_updated": datetime.now().isoformat()

@@ -30,7 +30,7 @@ TMP_BODY="$(mktemp -t pr-body.XXXXXX.md)"
 
 # AI Configuration
 USE_AI="${USE_AI:-true}"
-AI_MODEL="${AI_MODEL:-anthropic.claude-3-sonnet-20240229-v1:0}"
+AI_MODEL="${AI_MODEL:-us.anthropic.claude-sonnet-4-6}"
 AI_MAX_TOKENS="${AI_MAX_TOKENS:-1000}"
 
 # Section: diffs & commits

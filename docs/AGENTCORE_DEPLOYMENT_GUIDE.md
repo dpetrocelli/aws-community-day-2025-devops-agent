@@ -1,455 +1,249 @@
-# 🚀 AWS DevOps Agent - Bedrock AgentCore Deployment Guide
+# AWS DevOps Agent - Bedrock AgentCore Deployment Guide
 
-## Overview
+This guide covers running the agent as an Amazon Bedrock AgentCore Runtime, in two parts:
 
-This guide provides step-by-step instructions for deploying the AWS DevOps Agent to Amazon Bedrock AgentCore with comprehensive safety measures and human-in-the-loop verification.
+1. **Local, no AWS account, no cost.** Build the runtime image and call it on your laptop with a local Ollama model and a local AWS emulator. Everything in this part was run end to end.
+2. **Real AWS account, costs money.** Push the image to ECR and create the runtime. The commands are checked against the AWS CLI reference, but this part was **not executed** while preparing the guide.
 
-## Prerequisites
+Last verified: December 2026, with `bedrock-agentcore` 1.30.0, `strands-agents` 1.69.0, AWS CLI 2.42.
 
-### System Requirements
-- Python 3.10+
-- Docker (for containerization)
-- AWS CLI configured with production credentials
-- Virtual environment support
-- `uv` package manager (for MCP servers)
+## What needs an AWS account
 
-### Environment Variables
-The agent uses environment variables for configuration. See [Environment Variables Guide](ENVIRONMENT_VARIABLES.md) for complete details.
+| Step | Command | AWS account | Cost |
+|------|---------|-------------|------|
+| Build the image | `make agentcore-build` | No | None |
+| Run the runtime locally | `make agentcore-run-local` | No | None |
+| Call `/ping` and `/invocations` locally | `make agentcore-test-local` | No | None |
+| Push the image to ECR | `make agentcore-deploy` | **Yes** | ECR storage |
+| Create or update the runtime | `make agentcore-deploy` | **Yes** | AgentCore Runtime usage |
+| Invoke the deployed runtime | `make agentcore-invoke` | **Yes** | Runtime usage + Bedrock model tokens + CloudWatch logs |
+| Delete the runtime | `make agentcore-destroy` | **Yes** | None (stops the cost) |
 
-**Required (NO DEFAULTS for production safety):**
-- `AWS_REGION` - AWS region (e.g., us-east-1)
-- `BEDROCK_MODEL_ID` - Model ID (e.g., claude-3.5-sonnet)
-- `PORT` - Server port (e.g., 8080)
-- `HOST` - Server host (e.g., 0.0.0.0)
+Local mode sets fake credentials (`AWS_ACCESS_KEY_ID=test`) and `AWS_ENDPOINT_URL`, so the local container cannot reach real AWS. `deploy.sh` refuses to run when `AWS_ENDPOINT_URL` is set.
 
-**Optional:**
-- `DEBUG_MODE` - Debug mode (default: false)
-- `LOG_LEVEL` - Log level (default: INFO)
-- `AWS_PROFILE` - AWS profile (default: default)
-- `MCP_TIMEOUT` - MCP server timeout (default: 30)
-- `MCP_MAX_WORKERS` - MCP max workers (default: 10)
+## How it fits together
 
-### AWS Permissions Required
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "bedrock:*",
-                "ecr:*",
-                "iam:*",
-                "cloudformation:*",
-                "s3:*",
-                "logs:*",
-                "ce:*",
-                "cloudwatch:*",
-                "pricing:*"
-            ],
-            "Resource": "*"
-        }
-    ]
-}
+```
+deployment/bedrock/
+├── app.py                   # Runtime entrypoint (BedrockAgentCoreApp)
+├── Dockerfile               # Runtime image, built from the repository root
+├── Dockerfile.dockerignore  # Keeps the build context to src/ + app.py
+├── deploy.sh                # Real deploy: ECR + create/update runtime (AWS CLI)
+├── .env.example             # Environment template
+└── iam-policy.json          # Permissions for the runtime execution role
 ```
 
-## Quick Start Deployment
+AgentCore Runtime hosts a container that follows a small HTTP contract. `app.py` gets it from the SDK:
 
-### 1. Complete Setup (5 minutes)
-```bash
-# Clone and setup everything
-git clone <repository-url>
-cd aws-community-day-2025-devops-agent
-make setup
-source .venv/bin/activate
+```python
+from bedrock_agentcore.runtime import BedrockAgentCoreApp
+
+app = BedrockAgentCoreApp()
+
+@app.entrypoint
+def invoke(payload, context=None):
+    result = get_agent(context.session_id)(payload["prompt"])
+    return {"response": str(result), "status": "success"}
+
+app.run(port=8080, host="0.0.0.0")
 ```
 
-### 2. Configure Environment Variables (2 minutes)
+| Contract item | Value |
+|---------------|-------|
+| Platform | `linux/arm64` |
+| Listen address | `0.0.0.0:8080` |
+| Invoke | `POST /invocations`, JSON body `{"prompt": "..."}` |
+| Health | `GET /ping`, answers `{"status": "Healthy", ...}` |
+| Session | Header `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` (33 characters or more through the API) |
+
+The SDK registers `/invocations`, `/ping` and `/ws`. There is no `/health`, `/metrics` or `/invoke` endpoint: earlier versions of this repo used them and they did not work with the current SDK.
+
+`app.py` keeps one Strands `Agent` per session id, so follow-up questions in the same session keep their context.
+
+## Part 1: test locally without AWS
+
+### Prerequisites
+
+- Docker (Docker Desktop, or any engine with `buildx`)
+- [Ollama](https://ollama.com) running on the host with a model that supports tool calling, for example `ollama pull qwen3:8b`
+- The local AWS emulator from this repo: `make local-up && make local-seed`
+
+### 1. Build the image
+
 ```bash
-# Create production environment file
-make agentcore-env-prod
-
-# Or create development environment file
-make agentcore-env-dev
-
-# Or set system environment variables
-export AWS_REGION=us-east-1
-export BEDROCK_MODEL_ID=claude-3.5-sonnet
-export PORT=8080
-export HOST=0.0.0.0
-export DEBUG_MODE=false
-```
-
-### 3. Validate Configuration (1 minute)
-```bash
-# Validate environment configuration
-make agentcore-validate
-```
-
-### 4. Test Locally (5 minutes)
-```bash
-# Test deployment locally before production
-make agentcore-test-local
-```
-
-### 5. Build Docker Image (3 minutes)
-```bash
-# Build containerized image
 make agentcore-build
 ```
 
-### 6. Deploy to Production (10 minutes)
+This runs `docker buildx build --platform linux/arm64 -f deployment/bedrock/Dockerfile -t aws-devops-agent:local --load .` from the repository root. On an x86 machine Docker needs QEMU emulation for `linux/arm64`; to build a native image for local testing only, use `make agentcore-build AGENTCORE_PLATFORM=linux/amd64` (and pass the same variable to the run and test targets).
+
+### 2. Run it and call it
+
 ```bash
-# Deploy with human verification
+make agentcore-test-local OLLAMA_MODEL=qwen3:8b
+```
+
+The target starts the container, waits for `GET /ping`, sends one prompt to `POST /invocations`, prints the JSON answer and stops the container. It exits non-zero if the answer is not `"status": "success"`.
+
+Inside the container, `localhost` is the container itself, so the target points the agent to `host.docker.internal` for both Ollama (`11434`) and the emulator (`4566`).
+
+Result of the run used to verify this guide (model `qwen3.5:9b-q8_0`, moto emulator seeded with `make local-seed`, about 95 seconds on an Apple Silicon laptop, most of it model time):
+
+```
+⏳ Waiting for GET /ping on http://localhost:8080 ...
+✅ Runtime up (model qwen3.5:9b-q8_0 via Ollama)
+🏥 GET /ping
+{"status":"Healthy","time_of_last_update":1796692764}
+🧪 POST /invocations: List the unattached EBS volumes in us-east-1 with their IDs and sizes.
+{
+  "response": "... | `vol-f6c903af56af8adb1` | 100 GB | gp2 | ... | `vol-6cf48175874024cfa` | 50 GB | gp3 | ...",
+  "status": "success",
+  "agent": "AWS DevOps Agent",
+  "session_id": "local-session-0000000000000000000000001",
+  "model_provider": "ollama",
+  "model_id": "qwen3.5:9b-q8_0"
+}
+✅ AgentCore local test passed
+```
+
+The two volume IDs are the unattached volumes that exist in the emulator, so the answer comes from a real tool call and not from the model's imagination. Volume IDs change every time the emulator is seeded.
+
+### 3. Keep it running and try your own prompts
+
+```bash
+make agentcore-run-local OLLAMA_MODEL=qwen3:8b       # start and leave running
+make agentcore-test AGENTCORE_PROMPT="Which EC2 instances are stopped?"
+make agentcore-logs                                  # container logs
+make agentcore-stop-local
+```
+
+Or with `curl`:
+
+```bash
+curl -s http://localhost:8080/ping
+
+curl -s -X POST http://localhost:8080/invocations \
+  -H "Content-Type: application/json" \
+  -H "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: my-local-session-00000000000000001" \
+  -d '{"prompt": "List the unattached EBS volumes in us-east-1"}'
+```
+
+### Local settings
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `OLLAMA_MODEL` | `qwen3:8b` | Local model |
+| `OLLAMA_HOST` | `http://localhost:11434` | Ollama on the host |
+| `LOCAL_AWS_PORT` | `4566` | Emulator port on the host |
+| `AGENTCORE_PORT` | `8080` | Host port for the runtime |
+| `AGENTCORE_PROMPT` | EBS volumes question | Prompt sent by `agentcore-test` |
+| `AGENTCORE_IMAGE` | `aws-devops-agent:local` | Image tag |
+| `KEEP` | empty | `KEEP=1` leaves the container running after `agentcore-test-local` |
+
+The local container runs with `MCP_DISABLED=true`: the AWS MCP servers (Cost Explorer, CloudWatch, Pricing) need real AWS, so the tools use boto3 against the emulator instead.
+
+## Part 2: deploy to AgentCore Runtime (real AWS account)
+
+> Everything below creates billable resources in a real account. It was not executed while preparing this guide. Run `make agentcore-test-local` first.
+
+### Prerequisites
+
+- AWS CLI v2 recent enough to have `aws bedrock-agentcore-control` (2.42 was used to check the syntax)
+- Credentials for the target account: `aws sts get-caller-identity`
+- Access to the Bedrock model set in `BEDROCK_MODEL_ID`, in the chosen region
+- An IAM **execution role** for the runtime:
+  - Trust policy that lets `bedrock-agentcore.amazonaws.com` assume it
+  - Permission to pull the image from ECR, write CloudWatch logs and invoke the Bedrock model
+  - The read permissions the agent tools need: start from `deployment/bedrock/iam-policy.json` and remove what you do not use
+
+### Deploy
+
+```bash
+export AWS_REGION=us-east-1
+export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<runtime-execution-role>
+export BEDROCK_MODEL_ID=claude-sonnet-5.5     # optional, this is the default
+
 make agentcore-deploy
 ```
 
-## New AgentCore Components
+`make agentcore-deploy` asks for three confirmations and then runs `deployment/bedrock/deploy.sh deploy`, which:
 
-### Production-Ready Features
-- **Dockerfile**: Multi-stage build with security hardening
-- **Bedrock Configuration**: `.bedrock_agentcore.yaml` for official AgentCore deployment
-- **Health Monitoring**: `/health` and `/metrics` endpoints for observability
-- **Enhanced Logging**: Structured logging with request tracking
-- **IAM Policy**: Comprehensive permissions for all AWS services
-- **Environment Validation**: Strict validation with no defaults for production safety
+1. Creates the ECR repository `aws-devops-agent` if it does not exist and logs Docker in to ECR.
+2. Builds the image for `linux/arm64` without the Ollama client (`--build-arg EXTRA_PIP=""`) and pushes it.
+3. Calls `aws bedrock-agentcore-control create-agent-runtime` (or `update-agent-runtime` if a runtime named `aws_devops_agent` exists) with the image URI, the role, `networkMode=PUBLIC` and the environment variables `AWS_REGION`, `BEDROCK_MODEL_ID`, `PORT`, `HOST`.
 
-### File Structure
-```
-deployment/bedrock/
-├── app.py                    # Main AgentCore application
-├── Dockerfile               # Container configuration
-├── .bedrock_agentcore.yaml  # AgentCore configuration
-├── env.example              # Environment template
-├── iam-policy.json          # IAM permissions
-└── .env                     # Environment variables (generated)
-```
+### Check, invoke, delete
 
-## Detailed Deployment Process
-
-### Phase 1: Environment Preparation
-
-#### 1.1 Verify Prerequisites
 ```bash
-# Check Python version
-python3 --version  # Should be 3.10+
-
-# Check AWS credentials
-aws sts get-caller-identity
-
-# Check virtual environment
-ls -la .venv/
+make agentcore-status                                   # wait for status READY
+make agentcore-invoke AGENTCORE_PROMPT="What can you do?"
+make agentcore-destroy                                  # deletes the runtime
 ```
 
-#### 1.2 Complete Setup
-```bash
-# Run complete setup (includes AgentCore installation)
-make setup
+`agentcore-invoke` calls `aws bedrock-agentcore invoke-agent-runtime` with a new session id. From Python:
 
-# Verify installation
-make status
+```python
+import boto3, json, uuid
+
+client = boto3.client("bedrock-agentcore", region_name="us-east-1")
+response = client.invoke_agent_runtime(
+    agentRuntimeArn="arn:aws:bedrock-agentcore:us-east-1:<account-id>:runtime/<runtime-id>",
+    runtimeSessionId=f"session-{uuid.uuid4()}",          # 33 characters or more
+    payload=json.dumps({"prompt": "What can you do?"}),
+)
+print(response["response"].read().decode())
 ```
 
-### Phase 2: Configuration
+`make agentcore-destroy` deletes the runtime but keeps the ECR repository. The script prints the command that removes it.
 
-#### 2.1 Configure AgentCore
-```bash
-# Configure for production deployment
-make agentcore-configure
-```
+### Deploy settings
 
-This command will:
-- Generate `.bedrock_agentcore.yaml` configuration file
-- Create `Dockerfile` for containerization
-- Set up production environment settings
-- Configure region and environment parameters
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `AGENTCORE_ROLE_ARN` | none, required | Execution role of the runtime |
+| `AWS_REGION` | `us-east-1` | Region for ECR and the runtime |
+| `AGENTCORE_RUNTIME_NAME` | `aws_devops_agent` | Runtime name (letters, digits, underscores) |
+| `AGENTCORE_ECR_REPO` | `aws-devops-agent` | ECR repository |
+| `AGENTCORE_IMAGE_TAG` | `latest` | Image tag pushed to ECR |
+| `BEDROCK_MODEL_ID` | `claude-sonnet-5.5` | Friendly name or full Bedrock model ID |
 
-#### 2.2 Review Configuration
-```bash
-# Review generated configuration
-cat deployment/bedrock/.bedrock_agentcore.yaml
-cat deployment/bedrock/Dockerfile
-```
+## About the AgentCore CLIs
 
-**Critical Review Points:**
-- Entrypoint points to `app.py`
-- Region set to `us-east-1`
-- Environment set to `production`
-- Agent name is appropriate
-- Resource limits are reasonable
+- **`bedrock-agentcore` (Python SDK)**: current, and the only AgentCore package the runtime needs. It provides `BedrockAgentCoreApp`.
+- **`bedrock-agentcore-starter-toolkit` (Python, `agentcore configure` / `agentcore launch`)**: deprecated by AWS in favour of the AgentCore CLI. This repo no longer installs it, and the hand-written `.bedrock_agentcore.yaml` that used to live in `deployment/bedrock/` was removed: it was not in the format the toolkit generated and nothing read it.
+- **AgentCore CLI (`npm install -g @aws/agentcore`, Node.js 20.12 or later)**: the tool AWS recommends for new projects (`agentcore create`, `agentcore dev`, `agentcore deploy`, `agentcore invoke`). It expects its own project layout (`agentcore/agentcore.json`, a CDK app, code under `app/`), so adopting it means restructuring this repo. It was not used or tested here. `deploy.sh` uses the plain AWS CLI instead, which works with the existing layout.
 
-### Phase 3: Local Testing
-
-#### 3.1 Test Deployment Locally
-```bash
-# Test the deployment locally
-make agentcore-test-local
-```
-
-This will:
-- Build the Docker image locally
-- Start the agent in local mode
-- Test all functionality
-- Verify MCP server connections
-
-#### 3.2 Verify Local Functionality
-```bash
-# Test agent capabilities
-make agentcore-test
-```
-
-**Test Scenarios:**
-- Basic agent response
-- Cost analysis tools
-- IaC analysis tools
-- Security compliance tools
-- Multi-account operations
-
-### Phase 4: Production Deployment
-
-#### 4.1 Human Verification (Mandatory)
-```bash
-# Run human verification process
-make agentcore-deploy-verify
-```
-
-This will prompt for:
-- Authorization confirmation
-- Configuration review confirmation
-- Final deployment confirmation
-
-#### 4.2 Deploy to Production
-```bash
-# Deploy to Bedrock AgentCore
-make agentcore-deploy
-```
-
-This will:
-- Build production Docker image
-- Push to Amazon ECR
-- Deploy to Bedrock AgentCore
-- Configure production environment
-
-### Phase 5: Post-Deployment Verification
-
-#### 5.1 Immediate Verification
-```bash
-# Check deployment status
-make agentcore-status
-
-# Test deployed agent
-make agentcore-test
-
-# View logs
-make agentcore-logs
-```
-
-#### 5.2 Comprehensive Monitoring
-```bash
-# Run comprehensive monitoring
-make agentcore-monitor
-```
-
-## Safety Measures
-
-### Human-in-the-Loop Verification
-- **Mandatory approval** before production deployment
-- **Multi-step confirmation** process
-- **Configuration review** requirement
-- **Authorization check** for deployment personnel
-
-### Environment Protection
-- **Production-only** deployment target
-- **Explicit environment confirmation**
-- **Account verification** before deployment
-- **Region validation** to prevent misconfiguration
-
-### Rollback Capabilities
-- **Immediate rollback** available (`make agentcore-rollback`)
-- **Version tracking** for easy rollback
-- **Verification steps** after rollback
-- **Monitoring** to detect issues
-
-## Monitoring and Maintenance
-
-### Daily Monitoring
-```bash
-# Check agent status
-make agentcore-status
-
-# Review recent logs
-make agentcore-logs
-
-# Test functionality
-make agentcore-test
-```
-
-### Weekly Maintenance
-```bash
-# Comprehensive monitoring
-make agentcore-monitor
-
-# Check MCP server health
-make mcp-check
-
-# Run full test suite
-make test
-```
-
-### Monthly Review
-- Review performance metrics
-- Analyze cost impact
-- Update documentation
-- Plan improvements
+References:
+- [AgentCore Runtime HTTP protocol contract](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-http-protocol-contract.html)
+- [Deploy a custom agent without the toolkit](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/getting-started-custom.html)
+- [AgentCore CLI](https://github.com/aws/agentcore-cli)
 
 ## Troubleshooting
 
-### Common Issues
+| Symptom | Cause and fix |
+|---------|---------------|
+| `No Ollama on http://localhost:11434` | Start Ollama and pull the model: `ollama pull <model>` |
+| `No AWS emulator on http://localhost:4566` | `make local-up && make local-seed` |
+| `Runtime did not start` | The target prints the container logs. A missing model shows up on the first `/invocations` call, not at start |
+| `/invocations` answers `"status": "error"` | Read the `error` field, then `make agentcore-logs` |
+| Port 8080 in use | `make agentcore-test-local AGENTCORE_PORT=8081` |
+| On Linux, the container cannot reach Ollama | Ollama listens on `127.0.0.1` by default. Start it with `OLLAMA_HOST=0.0.0.0` so the Docker bridge can reach it |
+| `Environment configuration failed` with Bedrock | `AWS_REGION`, `BEDROCK_MODEL_ID`, `PORT` and `HOST` are all required when `MODEL_PROVIDER` is not `ollama`. See `deployment/bedrock/.env.example` |
 
-#### 1. Virtual Environment Not Found
+## Command reference
+
 ```bash
-# Error: Virtual environment not found
-# Solution: Run setup first
-make setup
-source .venv/bin/activate
+# Local, no AWS
+make agentcore-build          # build the runtime image
+make agentcore-test-local     # run, call /ping and /invocations, stop
+make agentcore-run-local      # run and leave running
+make agentcore-test           # call /ping and /invocations on the running container
+make agentcore-logs           # container logs
+make agentcore-stop-local     # stop the container
+make agentcore-env ENV=dev    # create deployment/bedrock/.env from .env.example
+
+# Real AWS account (costs money)
+make agentcore-deploy         # confirmations, then ECR push + create/update runtime
+make agentcore-status         # runtime status
+make agentcore-invoke         # invoke the deployed runtime
+make agentcore-destroy        # delete the runtime
 ```
-
-#### 2. AWS Credentials Not Configured
-```bash
-# Error: AWS credentials not found
-# Solution: Configure AWS credentials
-aws configure
-aws sts get-caller-identity
-```
-
-#### 3. AgentCore CLI Not Found
-```bash
-# Error: agentcore command not found
-# Solution: Install AgentCore CLI
-make agentcore-install
-```
-
-#### 4. MCP Servers Not Available
-```bash
-# Error: MCP servers not available
-# Solution: Install MCP servers
-make mcp-install
-make mcp-check
-```
-
-#### 5. Deployment Fails
-```bash
-# Error: Deployment failed
-# Solution: Check logs and rollback if needed
-make agentcore-logs
-make agentcore-rollback
-```
-
-### Debug Mode
-```bash
-# Enable debug logging
-export LOG_LEVEL=DEBUG
-make agentcore-deploy
-
-# Check detailed logs
-make agentcore-logs
-```
-
-## Emergency Procedures
-
-### Critical Issues
-1. **Immediate Rollback**
-   ```bash
-   make agentcore-rollback
-   ```
-
-2. **Check Status**
-   ```bash
-   make agentcore-status
-   ```
-
-3. **Review Logs**
-   ```bash
-   make agentcore-logs
-   ```
-
-4. **Contact Support**
-   - Check emergency contacts in deployment checklist
-   - Escalate according to severity
-
-### Performance Issues
-1. **Monitor Performance**
-   ```bash
-   make agentcore-monitor
-   ```
-
-2. **Check Resource Usage**
-   ```bash
-   make agentcore-logs | grep -i "memory\|cpu\|error"
-   ```
-
-3. **Scale if Needed**
-   - Contact AWS support for scaling options
-   - Consider resource adjustments
-
-## Best Practices
-
-### Security
-- Use IAM roles instead of access keys
-- Rotate credentials regularly
-- Monitor access logs
-- Implement least privilege access
-
-### Performance
-- Monitor resource usage
-- Set up CloudWatch alarms
-- Regular performance reviews
-- Optimize based on usage patterns
-
-### Maintenance
-- Regular health checks
-- Update dependencies
-- Monitor security advisories
-- Plan maintenance windows
-
-## Support and Resources
-
-### Documentation
-- [Deployment Checklist](DEPLOYMENT_CHECKLIST.md)
-- [Usage Guide](APP_USAGE.md)
-- [AWS Security Analysis](AWS_SECURITY_ANALYSIS.md)
-
-### Commands Reference
-```bash
-# Setup and Installation
-make setup                    # Complete setup
-make agentcore-install        # Install AgentCore CLI
-make mcp-install             # Install MCP servers
-
-# Configuration and Testing
-make agentcore-configure      # Configure for production
-make agentcore-test-local     # Test locally
-
-# Deployment
-make agentcore-deploy-verify  # Human verification
-make agentcore-deploy         # Deploy to production
-
-# Monitoring and Management
-make agentcore-status         # Check status
-make agentcore-logs           # View logs
-make agentcore-test           # Test agent
-make agentcore-monitor        # Comprehensive monitoring
-
-# Emergency
-make agentcore-rollback       # Rollback deployment
-```
-
-### Getting Help
-- Check this guide and deployment checklist
-- Review logs for error details
-- Contact DevOps team for support
-- Escalate critical issues immediately
-
----
-
-**⚠️ IMPORTANT**: Always follow the deployment checklist and never skip human verification steps. Production deployments require explicit approval and careful monitoring.
