@@ -17,7 +17,7 @@ Last verified: December 2026, with `bedrock-agentcore` 1.30.0, `strands-agents` 
 | Push the image to ECR | `make agentcore-deploy` | **Yes** | ECR storage |
 | Create or update the runtime | `make agentcore-deploy` | **Yes** | AgentCore Runtime usage |
 | Invoke the deployed runtime | `make agentcore-invoke` | **Yes** | Runtime usage + Bedrock model tokens + CloudWatch logs |
-| Delete the runtime | `make agentcore-destroy` | **Yes** | None (stops the cost) |
+| Delete everything the deploy created | `make agentcore-destroy` | **Yes** | None (stops the cost) |
 
 Local mode sets fake credentials (`AWS_ACCESS_KEY_ID=test`) and `AWS_ENDPOINT_URL`, so the local container cannot reach real AWS. `deploy.sh` refuses to run when `AWS_ENDPOINT_URL` is set.
 
@@ -30,7 +30,8 @@ deployment/bedrock/
 ├── Dockerfile.dockerignore  # Keeps the build context to src/ + app.py
 ├── deploy.sh                # Real deploy: ECR + create/update runtime (AWS CLI)
 ├── .env.example             # Environment template
-└── iam-policy.json          # Permissions for the runtime execution role
+├── runtime-role-policy.json # What the runtime needs to start (ECR pull, logs, traces, model)
+└── iam-policy.json          # Read permissions of the agent tools
 ```
 
 AgentCore Runtime hosts a container that follows a small HTTP contract. `app.py` gets it from the SDK:
@@ -143,23 +144,31 @@ The local container runs with `MCP_DISABLED=true`: the AWS MCP servers (Cost Exp
 
 ## Part 2: deploy to AgentCore Runtime (real AWS account)
 
-> Everything below creates billable resources in a real account. It was not executed while preparing this guide. Run `make agentcore-test-local` first.
+> Everything below creates billable resources in a real account. Run `make agentcore-test-local` first. The deploy, status, invoke and destroy steps were run end to end against a real account (us-east-1) with a single read-only prompt.
 
 ### Prerequisites
 
 - AWS CLI v2 recent enough to have `aws bedrock-agentcore-control` (2.42 was used to check the syntax)
 - Credentials for the target account: `aws sts get-caller-identity`
 - Access to the Bedrock model set in `BEDROCK_MODEL_ID`, in the chosen region
-- An IAM **execution role** for the runtime:
-  - Trust policy that lets `bedrock-agentcore.amazonaws.com` assume it
-  - Permission to pull the image from ECR, write CloudWatch logs and invoke the Bedrock model
-  - The read permissions the agent tools need: start from `deployment/bedrock/iam-policy.json` and remove what you do not use
+- Permission to create an IAM role, or an existing **execution role** passed in `AGENTCORE_ROLE_ARN`
+
+### Execution role
+
+If `AGENTCORE_ROLE_ARN` is not set, the script creates the role `<ecr-repo>-runtime` with:
+
+- A trust policy that lets only `bedrock-agentcore.amazonaws.com` assume it, limited to this account and region
+- `runtime-role-policy.json`: what the runtime needs to start (pull its own image, write its logs, traces and metrics, get its workload token, invoke Bedrock models)
+- `iam-policy.json`: the read permissions of the agent tools. It is broad (it can read S3 objects and IAM configuration, for example). Trim it, or point `AGENTCORE_TOOLS_POLICY` at a smaller file, before deploying to an account that matters
+
+A role that already exists and was not created by the script is used as it is: its policies are not touched and `make agentcore-destroy` leaves it in place. If you bring your own role, it needs the permissions in `runtime-role-policy.json`, or the runtime cannot start.
 
 ### Deploy
 
 ```bash
 export AWS_REGION=us-east-1
-export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<runtime-execution-role>
+export AGENTCORE_TAGS="Project=aws-devops-agent,Owner=me"   # optional, tags every resource
+# export AGENTCORE_ROLE_ARN=arn:aws:iam::<account-id>:role/<your-role>   # optional, see above
 export BEDROCK_MODEL_ID=claude-sonnet-5.5     # optional, this is the default
 
 make agentcore-deploy
@@ -167,16 +176,20 @@ make agentcore-deploy
 
 `make agentcore-deploy` asks for three confirmations and then runs `deployment/bedrock/deploy.sh deploy`, which:
 
-1. Creates the ECR repository `aws-devops-agent` if it does not exist and logs Docker in to ECR.
-2. Builds the image for `linux/arm64` without the Ollama client (`--build-arg EXTRA_PIP=""`) and pushes it.
-3. Calls `aws bedrock-agentcore-control create-agent-runtime` (or `update-agent-runtime` if a runtime named `aws_devops_agent` exists) with the image URI, the role, `networkMode=PUBLIC` and the environment variables `AWS_REGION`, `BEDROCK_MODEL_ID`, `PORT`, `HOST`.
+1. Creates the execution role, unless `AGENTCORE_ROLE_ARN` is set.
+2. Creates the ECR repository `aws-devops-agent` if it does not exist and logs Docker in to ECR.
+3. Builds the image for `linux/arm64` without the Ollama client (`--build-arg EXTRA_PIP=""`) and pushes it with a unique tag (UTC timestamp plus commit).
+4. Calls `aws bedrock-agentcore-control create-agent-runtime` (or `update-agent-runtime` if a runtime named `aws_devops_agent` exists) with the image URI, the role, `networkMode=PUBLIC`, `serverProtocol=HTTP` and the environment variables `AWS_REGION`, `BEDROCK_MODEL_ID`, `PORT`, `HOST`.
+5. Creates the log group of the runtime with a retention period (14 days by default).
+
+The role, the repository, the runtime and the log group get the tags in `AGENTCORE_TAGS`. The runtime takes about 3 minutes to go from `CREATING` to `READY`.
 
 ### Check, invoke, delete
 
 ```bash
 make agentcore-status                                   # wait for status READY
 make agentcore-invoke AGENTCORE_PROMPT="What can you do?"
-make agentcore-destroy                                  # deletes the runtime
+make agentcore-destroy                                  # deletes everything deploy created
 ```
 
 `agentcore-invoke` calls `aws bedrock-agentcore invoke-agent-runtime` with a new session id. From Python:
@@ -193,17 +206,21 @@ response = client.invoke_agent_runtime(
 print(response["response"].read().decode())
 ```
 
-`make agentcore-destroy` deletes the runtime but keeps the ECR repository. The script prints the command that removes it.
+`make agentcore-destroy` deletes the runtime, waits until it is gone, and then deletes its log groups, the ECR repository (with its images) and the execution role, if the script created it.
 
 ### Deploy settings
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `AGENTCORE_ROLE_ARN` | none, required | Execution role of the runtime |
+| `AGENTCORE_ROLE_ARN` | empty | Existing execution role. Empty: the script creates one |
+| `AGENTCORE_ROLE_NAME` | `<ecr-repo>-runtime` | Name of the role the script creates |
+| `AGENTCORE_TOOLS_POLICY` | `deployment/bedrock/iam-policy.json` | Read permissions given to the agent tools |
+| `AGENTCORE_TAGS` | `Project=aws-devops-agent` | Tags for every resource, as `Key=Value,Key=Value` |
+| `AGENTCORE_LOG_RETENTION_DAYS` | `14` | Retention of the runtime log group |
 | `AWS_REGION` | `us-east-1` | Region for ECR and the runtime |
 | `AGENTCORE_RUNTIME_NAME` | `aws_devops_agent` | Runtime name (letters, digits, underscores) |
 | `AGENTCORE_ECR_REPO` | `aws-devops-agent` | ECR repository |
-| `AGENTCORE_IMAGE_TAG` | `latest` | Image tag pushed to ECR |
+| `AGENTCORE_IMAGE_TAG` | UTC timestamp + commit | Image tag pushed to ECR |
 | `BEDROCK_MODEL_ID` | `claude-sonnet-5.5` | Friendly name or full Bedrock model ID |
 
 ## About the AgentCore CLIs

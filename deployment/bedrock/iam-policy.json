@@ -2,11 +2,9 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "BedrockAgentCoreAccess",
+      "Sid": "BedrockModelDiscovery",
       "Effect": "Allow",
       "Action": [
-        "bedrock:InvokeModel",
-        "bedrock:InvokeModelWithResponseStream",
         "bedrock:GetFoundationModel",
         "bedrock:ListFoundationModels",
         "bedrock:GetModelInvocationLoggingConfiguration"
@@ -184,12 +182,9 @@
       "Resource": "*"
     },
     {
-      "Sid": "LogsAccess",
+      "Sid": "LogsReadAccess",
       "Effect": "Allow",
       "Action": [
-        "logs:CreateLogGroup",
-        "logs:CreateLogStream",
-        "logs:PutLogEvents",
         "logs:DescribeLogGroups",
         "logs:DescribeLogStreams",
         "logs:GetLogEvents",

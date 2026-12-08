@@ -83,7 +83,7 @@ help: ## Show this help message
 	@echo "\033[36magentcore-deploy\033[0m      REAL AWS (costs money): push to ECR, create/update the runtime"
 	@echo "\033[36magentcore-status\033[0m      REAL AWS: status of the deployed runtime"
 	@echo "\033[36magentcore-invoke\033[0m      REAL AWS: invoke the deployed runtime"
-	@echo "\033[36magentcore-destroy\033[0m     REAL AWS: delete the deployed runtime"
+	@echo "\033[36magentcore-destroy\033[0m     REAL AWS: delete the runtime, its logs, the ECR repo and the role"
 	@echo ""
 	@echo "📚 EXAMPLES & DEMOS"
 	@echo "===================="
@@ -507,7 +507,7 @@ agentcore-configure: ## Create deployment/bedrock/.env if missing and show the r
 	else echo "✅ deployment/bedrock/.env already exists"; fi
 	@echo "  - Entrypoint: deployment/bedrock/app.py (BedrockAgentCoreApp, POST /invocations, GET /ping)"
 	@echo "  - Image:      deployment/bedrock/Dockerfile ($(AGENTCORE_PLATFORM), port 8080)"
-	@echo "  - Deploy:     deployment/bedrock/deploy.sh (needs AGENTCORE_ROLE_ARN and a real AWS account)"
+	@echo "  - Deploy:     deployment/bedrock/deploy.sh (needs a real AWS account)"
 
 agentcore-validate: ## Validate environment configuration
 	@echo "🔍 Validating environment configuration..."
@@ -565,7 +565,7 @@ agentcore-deploy-verify: ## Human verification before a real deployment
 	@echo ""
 	@echo "  - Region:  $${AWS_REGION:-$$(aws configure get region 2>/dev/null || echo 'us-east-1')}"
 	@echo "  - Account: $$(aws sts get-caller-identity --query Account --output text 2>/dev/null || echo 'Not configured')"
-	@echo "  - Role:    $${AGENTCORE_ROLE_ARN:-NOT SET (export AGENTCORE_ROLE_ARN)}"
+	@echo "  - Role:    $${AGENTCORE_ROLE_ARN:-created by deploy.sh}"
 	@echo ""
 	@read -p "❓ Are you authorized to deploy to this account? (yes/no): " auth_confirm; \
 	if [ "$$auth_confirm" != "yes" ]; then echo "❌ Deployment aborted - unauthorized"; exit 1; fi
@@ -585,7 +585,7 @@ agentcore-status: ## REAL AWS: status of the deployed runtime
 agentcore-invoke: ## REAL AWS: invoke the deployed runtime (AGENTCORE_PROMPT="...")
 	@./deployment/bedrock/deploy.sh invoke "$(AGENTCORE_PROMPT)"
 
-agentcore-destroy: ## REAL AWS: delete the deployed runtime
+agentcore-destroy: ## REAL AWS: delete the runtime, its logs, the ECR repo and the role
 	@read -p "❓ Delete the AgentCore runtime in the current AWS account? (yes/no): " c; \
 	if [ "$$c" != "yes" ]; then echo "❌ Aborted"; exit 1; fi
 	@./deployment/bedrock/deploy.sh destroy
