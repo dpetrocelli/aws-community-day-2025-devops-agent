@@ -210,6 +210,12 @@ def validate_terraform_configuration(project_path: str) -> Dict[str, Any]:
                 ]
             }
             
+    except FileNotFoundError:
+        return {
+            "status": "error",
+            "error": "Terraform CLI not found",
+            "suggestion": "Install Terraform (https://developer.hashicorp.com/terraform/install) and try again"
+        }
     except Exception as e:
         return {
             "status": "error",
@@ -289,6 +295,12 @@ def plan_terraform_changes(project_path: str, environment: str = "production") -
                 ]
             }
             
+    except FileNotFoundError:
+        return {
+            "status": "error",
+            "error": "Terraform CLI not found",
+            "suggestion": "Install Terraform (https://developer.hashicorp.com/terraform/install) and try again"
+        }
     except Exception as e:
         return {
             "status": "error",
@@ -443,6 +455,12 @@ def _initialize_terraform(project_path: str) -> Dict[str, Any]:
                 "error": f"Terraform init failed: {result.stderr}",
                 "suggestion": "Check provider configurations and network connectivity"
             }
+    except FileNotFoundError:
+        return {
+            "status": "error",
+            "error": "Terraform CLI not found",
+            "suggestion": "Install Terraform (https://developer.hashicorp.com/terraform/install) and try again"
+        }
     except Exception as e:
         return {
             "status": "error",
